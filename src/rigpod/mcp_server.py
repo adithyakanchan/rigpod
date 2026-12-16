@@ -1,4 +1,4 @@
-"""MCP stdio server exposing rigpod's 28 tools (pods, processes, GPU sharing/queue, templates, volumes, secrets, registries)."""
+"""MCP stdio server exposing rigpod's 38 tools (pods, processes, templates, volumes, secrets, registries, and local serverless endpoints/jobs)."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ Recommended workflow:
 3. Use `exec-pod` for short setup/inspection commands (argv array, no shell, max 25s).
 4. Use `start-process`, `get-process`, `list-processes`, and `stop-process` for long-running GPU training/inference jobs (they survive service restarts and stop cleanly by process group).
 5. Save persistent data in `/workspace` (per-pod) or in a shared rigpod volume (`create-volume`). Fetch needed outputs before calling `delete-pod`, which permanently deletes the container and `/workspace` (shared volumes are preserved).
+6. For scale-to-zero inference across multiple models on one GPU, define serverless endpoints (`create-endpoint` with `workerMode: "http"` or `"sdk"`), submit jobs via `run-job` (optionally with `waitSeconds` up to 45s), poll/stream with `get-job` (with optional `sinceSeq`), and cancel with `cancel-job`. Idle scale-to-zero workers are automatically preempted when a pod or competing endpoint needs the GPU.
 """
 
 
@@ -747,6 +748,291 @@ def build_mcp_server(
     )
     async def delete_registry(registryId: str) -> str:
         return await _call("DELETE", f"/v1/registries/{registryId}")
+
+    # ------------------------------------------------------------------
+    # Step 4: Serverless Endpoints & Jobs (10 tools)
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="create-endpoint",
+        description=(
+            "Create a local serverless GPU/CPU endpoint that auto-scales workers on demand and scales to zero "
+            "when idle to reclaim VRAM. Supports `workerMode: 'http'` (standard HTTP inference server) and "
+            "`workerMode: 'sdk'` (unmodified serverless worker SDK images). Attach a shared volume for model caches."
+        ),
+        annotations=ToolAnnotations(
+            title="Create Serverless Endpoint",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )
+    async def create_endpoint(
+        name: str,
+        image: str | None = None,
+        templateId: str | None = None,
+        description: str | None = None,
+        workerMode: str = "sdk",
+        gpuCount: int | None = None,
+        gpuShared: bool | None = None,
+        command: list[str] | None = None,
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+        secretNames: list[str] | None = None,
+        volumes: list[dict[str, Any]] | None = None,
+        registryId: str | None = None,
+        shmSizeMb: int | None = None,
+        memoryLimitMb: int | None = None,
+        cpuCount: float | None = None,
+        httpPort: int = 8000,
+        httpHealthPath: str = "/health",
+        httpInvokePath: str = "/invoke",
+        httpEnvelope: str = "raw",
+        minWorkers: int = 0,
+        maxWorkers: int = 1,
+        idleTimeoutSeconds: int = 120,
+        startupTimeoutSeconds: int = 600,
+        executionTimeoutSeconds: int = 600,
+        maxRetries: int = 0,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "name": name,
+            "workerMode": workerMode,
+            "httpPort": httpPort,
+            "httpHealthPath": httpHealthPath,
+            "httpInvokePath": httpInvokePath,
+            "httpEnvelope": httpEnvelope,
+            "minWorkers": minWorkers,
+            "maxWorkers": maxWorkers,
+            "idleTimeoutSeconds": idleTimeoutSeconds,
+            "startupTimeoutSeconds": startupTimeoutSeconds,
+            "executionTimeoutSeconds": executionTimeoutSeconds,
+            "maxRetries": maxRetries,
+        }
+        for k, v in {
+            "image": image,
+            "templateId": templateId,
+            "description": description,
+            "gpuCount": gpuCount,
+            "gpuShared": gpuShared,
+            "command": command,
+            "workdir": workdir,
+            "env": env,
+            "secretNames": secretNames,
+            "volumes": volumes,
+            "registryId": registryId,
+            "shmSizeMb": shmSizeMb,
+            "memoryLimitMb": memoryLimitMb,
+            "cpuCount": cpuCount,
+        }.items():
+            if v is not None:
+                payload[k] = v
+        return await _call("POST", "/v1/endpoints", json_body=payload)
+
+    @server.tool(
+        name="list-endpoints",
+        description="List all local serverless endpoints with live worker counts, queue depth, and health status.",
+        annotations=ToolAnnotations(
+            title="List Serverless Endpoints",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def list_endpoints() -> str:
+        return await _call("GET", "/v1/endpoints")
+
+    @server.tool(
+        name="get-endpoint",
+        description="Get full configuration (env redacted), live worker summaries, and queue/job health for a serverless endpoint.",
+        annotations=ToolAnnotations(
+            title="Get Serverless Endpoint",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def get_endpoint(endpointId: str) -> str:
+        return await _call("GET", f"/v1/endpoints/{endpointId}")
+
+    @server.tool(
+        name="update-endpoint",
+        description="Update a serverless endpoint's scaling limits, timeouts, image/env, or reset UNHEALTHY state. Spec changes bump configVersion and drain/replace workers cleanly.",
+        annotations=ToolAnnotations(
+            title="Update Serverless Endpoint",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )
+    async def update_endpoint(
+        endpointId: str,
+        name: str | None = None,
+        description: str | None = None,
+        image: str | None = None,
+        workerMode: str | None = None,
+        gpuCount: int | None = None,
+        gpuShared: bool | None = None,
+        command: list[str] | None = None,
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+        secretNames: list[str] | None = None,
+        volumes: list[dict[str, Any]] | None = None,
+        registryId: str | None = None,
+        minWorkers: int | None = None,
+        maxWorkers: int | None = None,
+        idleTimeoutSeconds: int | None = None,
+        startupTimeoutSeconds: int | None = None,
+        executionTimeoutSeconds: int | None = None,
+        maxRetries: int | None = None,
+        resetHealth: bool = False,
+    ) -> str:
+        payload: dict[str, Any] = {"resetHealth": resetHealth}
+        for k, v in {
+            "name": name,
+            "description": description,
+            "image": image,
+            "workerMode": workerMode,
+            "gpuCount": gpuCount,
+            "gpuShared": gpuShared,
+            "command": command,
+            "workdir": workdir,
+            "env": env,
+            "secretNames": secretNames,
+            "volumes": volumes,
+            "registryId": registryId,
+            "minWorkers": minWorkers,
+            "maxWorkers": maxWorkers,
+            "idleTimeoutSeconds": idleTimeoutSeconds,
+            "startupTimeoutSeconds": startupTimeoutSeconds,
+            "executionTimeoutSeconds": executionTimeoutSeconds,
+            "maxRetries": maxRetries,
+        }.items():
+            if v is not None:
+                payload[k] = v
+        return await _call("PATCH", f"/v1/endpoints/{endpointId}", json_body=payload)
+
+    @server.tool(
+        name="delete-endpoint",
+        description="Delete a serverless endpoint, cancel its queued jobs, stop/remove all its workers, and release their GPUs.",
+        annotations=ToolAnnotations(
+            title="Delete Serverless Endpoint",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def delete_endpoint(endpointId: str) -> str:
+        return await _call("DELETE", f"/v1/endpoints/{endpointId}")
+
+    @server.tool(
+        name="run-job",
+        description=(
+            "Submit a JSON job to a serverless endpoint. Returns immediately in IN_QUEUE state by default, "
+            "or waits up to `waitSeconds` (max 45s) for synchronous completion. Pass `requestKey` for idempotent retries."
+        ),
+        annotations=ToolAnnotations(
+            title="Run Serverless Job",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def run_job(
+        endpointId: str,
+        input: Any = None,
+        waitSeconds: int | None = None,
+        executionTimeoutSeconds: int | None = None,
+        requestKey: str | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {"input": {} if input is None else input}
+        if waitSeconds is not None:
+            payload["waitSeconds"] = waitSeconds
+        if executionTimeoutSeconds is not None:
+            payload["executionTimeoutSeconds"] = executionTimeoutSeconds
+        if requestKey is not None:
+            payload["requestKey"] = requestKey
+        return await _call("POST", f"/v1/endpoints/{endpointId}/run", json_body=payload)
+
+    @server.tool(
+        name="get-job",
+        description=(
+            "Inspect a serverless job's status, progress, bounded output (truncated at `maxOutputChars` for context safety), "
+            "error, and optional incremental stream chunks (pass `sinceSeq: 0` then `nextSinceSeq`)."
+        ),
+        annotations=ToolAnnotations(
+            title="Get Serverless Job",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def get_job(
+        endpointId: str,
+        jobId: str,
+        sinceSeq: int | None = None,
+        maxOutputChars: int = 32768,
+    ) -> str:
+        params: dict[str, Any] = {"maxOutputChars": maxOutputChars}
+        if sinceSeq is not None:
+            params["sinceSeq"] = sinceSeq
+        return await _call("GET", f"/v1/endpoints/{endpointId}/jobs/{jobId}", params=params)
+
+    @server.tool(
+        name="list-jobs",
+        description="List recent jobs on a serverless endpoint, optionally filtered by status (IN_QUEUE, IN_PROGRESS, COMPLETED, FAILED, CANCELLED, TIMED_OUT).",
+        annotations=ToolAnnotations(
+            title="List Serverless Jobs",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def list_jobs(
+        endpointId: str,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> str:
+        params: dict[str, Any] = {"limit": limit}
+        if status:
+            params["status"] = status
+        return await _call("GET", f"/v1/endpoints/{endpointId}/jobs", params=params)
+
+    @server.tool(
+        name="cancel-job",
+        description="Cancel a queued or running serverless job (signals the worker's stop channel and recycles unresponsive workers after grace timeout).",
+        annotations=ToolAnnotations(
+            title="Cancel Serverless Job",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def cancel_job(endpointId: str, jobId: str) -> str:
+        return await _call("POST", f"/v1/endpoints/{endpointId}/jobs/{jobId}/cancel")
+
+    @server.tool(
+        name="purge-endpoint-queue",
+        description="Cancel all IN_QUEUE jobs on a serverless endpoint without interrupting currently running jobs.",
+        annotations=ToolAnnotations(
+            title="Purge Endpoint Queue",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def purge_endpoint_queue(endpointId: str) -> str:
+        return await _call("POST", f"/v1/endpoints/{endpointId}/purge-queue")
 
     return server
 

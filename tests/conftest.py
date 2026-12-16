@@ -48,6 +48,7 @@ async def service(
         db=db,
         runtime=fake_runtime,
         gpu_provider=fake_gpu,
+        start_callback_server=False,
     )
     await svc.start()
     try:

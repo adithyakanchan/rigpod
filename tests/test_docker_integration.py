@@ -19,17 +19,21 @@ from rigpod.db import StateDB
 from rigpod.errors import ConflictError
 from rigpod.gpu import NvmlGpuProvider
 from rigpod.models import (
+    CreateEndpointRequest,
     CreatePodRequest,
     CreateSecretRequest,
     CreateVolumeRequest,
     ExecPodRequest,
+    JobStatus,
     PodStatus,
     ProcessStatus,
+    RunJobRequest,
     StartPodRequest,
     StartProcessRequest,
     StopPodRequest,
     StopProcessRequest,
     VolumeMountSpec,
+    WorkerMode,
 )
 from rigpod.runtime.docker_rt import DockerRuntime
 from rigpod.service import RigpodService
@@ -275,3 +279,130 @@ async def test_real_docker_service_restart_mid_job_and_shared_volume(docker_env)
         await svc1.stop()
         db1.close()
         raise
+
+
+async def test_real_docker_serverless_http_and_sdk_workers_over_bridge(docker_env):
+    """Real Docker Engine test: both `http` mode and `sdk` mode CPU workers on `rigpod-serverless` bridge."""
+    cfg, _root = docker_env
+    cfg.serverless_network_name = "rigpod-serverless-it"
+    cfg.serverless_bridge_name = "rigpodit0"
+    cfg.serverless_subnet = "172.30.241.0/24"
+    cfg.serverless_gateway = "172.30.241.1"
+    cfg.serverless_callback_port = 18788
+    cfg.serverless_autoscale_interval_seconds = 0.5
+
+    rt = DockerRuntime(helper_image="python:3.12-alpine")
+    db = StateDB(cfg.db_path)
+    svc = RigpodService(cfg, db, rt, NvmlGpuProvider(), start_callback_server=True)
+    await svc.start()
+
+    ep_http_id = None
+    ep_sdk_id = None
+    try:
+        # 1. HTTP-mode worker container (pure stdlib Python HTTP server listening on 0.0.0.0:8000)
+        http_worker_code = (
+            "import json; from http.server import HTTPServer, BaseHTTPRequestHandler\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "  def log_message(self, *a): pass\n"
+            "  def do_GET(self):\n"
+            "    self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+            "  def do_POST(self):\n"
+            "    d = json.loads(self.rfile.read(int(self.headers['Content-Length'])))\n"
+            "    out = json.dumps({'sum': d['a'] + d['b'], 'mode': 'http'}).encode()\n"
+            "    self.send_response(200); self.send_header('Content-Type','application/json'); self.end_headers(); self.wfile.write(out)\n"
+            "HTTPServer(('0.0.0.0', 8000), H).serve_forever()\n"
+        )
+        ep_http = await svc.serverless.create_endpoint(
+            CreateEndpointRequest(
+                name="it-http-ep",
+                image="python:3.12-alpine",
+                workerMode=WorkerMode.HTTP,
+                gpuCount=0,
+                command=["python3", "-c", http_worker_code],
+                httpPort=8000,
+                httpHealthPath="/health",
+                httpInvokePath="/invoke",
+                minWorkers=0,
+                maxWorkers=1,
+                idleTimeoutSeconds=2,
+            )
+        )
+        ep_http_id = ep_http.endpointId
+        j_http = await svc.serverless.run_job(
+            ep_http_id, RunJobRequest(input={"a": 17, "b": 25}, waitSeconds=30)
+        )
+        assert j_http.status == JobStatus.COMPLETED
+        assert j_http.output == {"sum": 42, "mode": "http"}
+
+        # Wait for idle scale-to-zero
+        for _ in range(30):
+            await svc.serverless.autoscale_once()
+            if len((await svc.serverless.get_endpoint(ep_http_id)).workers) == 0:
+                break
+            await asyncio.sleep(0.25)
+        assert len((await svc.serverless.get_endpoint(ep_http_id)).workers) == 0
+
+        # 2. SDK-mode worker container over the real Docker bridge callback server!
+        sdk_worker_code = (
+            "import json, os, time, urllib.request\n"
+            "wid = os.environ['RUNPOD_POD_ID']\n"
+            "key = os.environ['RUNPOD_AI_API_KEY']\n"
+            "get_url = os.environ['RUNPOD_WEBHOOK_GET_JOB'].replace('$ID', wid)\n"
+            "done_tpl = os.environ['RUNPOD_WEBHOOK_POST_OUTPUT'].replace('$RUNPOD_POD_ID', wid)\n"
+            "stream_tpl = os.environ['RUNPOD_WEBHOOK_POST_STREAM'].replace('$RUNPOD_POD_ID', wid)\n"
+            "ping_url = os.environ['RUNPOD_WEBHOOK_PING'].replace('$RUNPOD_POD_ID', wid)\n"
+            "urllib.request.urlopen(urllib.request.Request(ping_url, headers={'Authorization': key})).read()\n"
+            "while True:\n"
+            "  req = urllib.request.Request(get_url + '&job_in_progress=0', headers={'Authorization': key})\n"
+            "  try:\n"
+            "    with urllib.request.urlopen(req, timeout=10) as r:\n"
+            "      if r.status == 204:\n"
+            "        continue\n"
+            "      job = json.loads(r.read().decode())\n"
+            "  except Exception:\n"
+            "    time.sleep(0.5); continue\n"
+            "  jid = job['id']; inp = job['input']\n"
+            "  for ch in ['chunk-1', 'chunk-2']:\n"
+            "    sreq = urllib.request.Request(stream_tpl.replace('$ID', jid) + '&isStream=false', data=json.dumps({'output': ch}).encode(), headers={'Authorization': key, 'Content-Type': 'application/x-www-form-urlencoded'})\n"
+            "    urllib.request.urlopen(sreq).read()\n"
+            "  dreq = urllib.request.Request(done_tpl.replace('$ID', jid) + '&isStream=true', data=json.dumps({'output': []}).encode(), headers={'Authorization': key, 'Content-Type': 'application/x-www-form-urlencoded'})\n"
+            "  urllib.request.urlopen(dreq).read()\n"
+        )
+        ep_sdk = await svc.serverless.create_endpoint(
+            CreateEndpointRequest(
+                name="it-sdk-ep",
+                image="python:3.12-alpine",
+                workerMode=WorkerMode.SDK,
+                gpuCount=0,
+                command=["python3", "-c", sdk_worker_code],
+                minWorkers=0,
+                maxWorkers=1,
+                idleTimeoutSeconds=2,
+            )
+        )
+        ep_sdk_id = ep_sdk.endpointId
+        j_sdk = await svc.serverless.run_job(
+            ep_sdk_id, RunJobRequest(input={"hello": "bridge"}, waitSeconds=30)
+        )
+        assert j_sdk.status == JobStatus.COMPLETED
+        assert j_sdk.output == ["chunk-1", "chunk-2"]
+        j_stream = await svc.serverless.get_job(ep_sdk_id, j_sdk.jobId, since_seq=0)
+        assert j_stream.streamChunks and len(j_stream.streamChunks) == 2
+    finally:
+        if ep_http_id:
+            try:
+                await svc.serverless.delete_endpoint(ep_http_id)
+            except Exception:
+                pass
+        if ep_sdk_id:
+            try:
+                await svc.serverless.delete_endpoint(ep_sdk_id)
+            except Exception:
+                pass
+        await svc.stop()
+        db.close()
+        try:
+            rt._get_client().networks.get("rigpod-serverless-it").remove()
+        except Exception:
+            pass
+

@@ -5,10 +5,10 @@ Turn your own Linux GPU machine into a local cloud-style GPU pod host for AI age
 ## Why rigpod?
 
 - **Local control plane, zero cloud lock-in**: Runs directly on your Linux machine using Docker Engine, NVIDIA Container Toolkit (CDI preferred, legacy runtime fallback), NVML, and SQLite.
-- **Built for AI agents and humans**: Ships with a 28-tool MCP stdio server (`rigpod mcp`), a full CLI (`rigpod`), a host diagnostics tool (`rigpod doctor`), and a standard `SKILL.md` workflow guide.
+- **Built for AI agents and humans**: Ships with a 38-tool MCP stdio server (`rigpod mcp`), a full CLI (`rigpod`), a host diagnostics tool (`rigpod doctor`), and a standard `SKILL.md` workflow guide.
 - **Safe remote access over SSH**: `rigpod serve` listens **only** on a private `0600` Unix domain socket inside a `0700` directory—no exposed network port or bearer token required. Remote machines connect through `ssh -T <host> ~/.local/bin/rigpod mcp`.
 - **Reliable long GPU jobs**: `exec-pod` is capped at 25 seconds with full process-group cleanup on timeout; `start-process` launches detached process-group jobs that survive `rigpod serve` restarts and stop cleanly (`TERM` → grace → `KILL`) with `/proc/<pid>/stat` start-time verification.
-- **Full convenience layer**: Exclusive or opt-in shared GPU scheduling, FIFO GPU queue, timed auto-stop, live/recreate `update-pod`, optional SSH and Jupyter access, reusable templates, shared persistent volumes, encrypted secrets, and private container registry credentials.
+- **Full convenience & local serverless layer**: Exclusive or opt-in shared GPU scheduling, FIFO GPU queue, timed auto-stop, live/recreate `update-pod`, optional SSH and Jupyter access, reusable templates, shared persistent volumes, encrypted secrets, private container registries, and **scale-to-zero local serverless endpoints** (`http` and `sdk` worker modes) with automatic idle-worker GPU preemption.
 
 ## Architecture
 
@@ -208,7 +208,7 @@ Clients that don't load skills still receive concise workflow instructions autom
 
 ---
 
-## MCP Tool Reference (28 Tools)
+## MCP Tool Reference (38 Tools)
 
 | Category | Tools |
 |---|---|
@@ -220,6 +220,14 @@ Clients that don't load skills still receive concise workflow instructions autom
 | **Shared volumes** | `create-volume`, `list-volumes`, `get-volume`, `delete-volume` |
 | **Secrets** | `create-secret`, `list-secrets`, `delete-secret` |
 | **Private registries** | `create-registry`, `list-registries`, `delete-registry` |
+| **Local serverless** | `create-endpoint`, `list-endpoints`, `get-endpoint`, `update-endpoint`, `delete-endpoint`, `run-job`, `get-job`, `list-jobs`, `cancel-job`, `purge-endpoint-queue` |
+
+### Local Serverless (`http` & `sdk` modes)
+
+Define multiple GPU model endpoints on a single GPU machine (e.g. Whisper, Flux, vLLM, or serverless worker SDK containers) with `minWorkers: 0` and an `idleTimeoutSeconds`. When a job arrives, `rigpod` starts a worker container, runs the job, returns JSON output (or incremental stream chunks), and scales back to zero when idle to free VRAM. If a pod or competing endpoint needs the GPU while a worker is idle, `rigpod` preempts the idle worker immediately without waiting for the idle timeout.
+
+- **`http` mode**: Wraps any HTTP server container (`--mode http --http-port 8000 --http-health-path /health --http-invoke-path /invoke`). Servers inside worker containers should bind to `0.0.0.0`.
+- **`sdk` mode**: Runs unmodified pull-based serverless worker images over an isolated Docker bridge (`rigpod0`, ICC disabled) with per-worker SHA-256 tokens, peer-IP checks, streaming chunks, progress updates, cancellation, and startup fitness-check handling. Attach a shared volume (`--volume hf-cache:/root/.cache/huggingface:rw`) so cold starts reuse cached model weights.
 
 ---
 
@@ -268,6 +276,18 @@ rigpod ps stop <pod-id> <process-id>
 rigpod pods stop <pod-id>
 rigpod pods start <pod-id>
 rigpod pods delete <pod-id>
+
+# Local serverless endpoints & jobs (scale-to-zero VRAM management)
+rigpod endpoints create --name whisper --mode http \
+  --image my-whisper-server:latest --gpu-count 1 \
+  --http-port 8000 --http-health-path /health --http-invoke-path /transcribe \
+  --min-workers 0 --max-workers 1 --idle-timeout 120 \
+  --volume hf-cache:/root/.cache/huggingface:rw
+rigpod endpoints list
+rigpod jobs run whisper --input '{"audio_url": "https://..."}' --wait 30
+rigpod jobs get whisper <job-id> --since-seq 0
+rigpod jobs cancel whisper <job-id>
+rigpod endpoints delete whisper
 ```
 
 ---

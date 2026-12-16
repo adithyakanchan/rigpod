@@ -51,6 +51,16 @@ EXPECTED_TOOLS = {
     "create-registry",
     "list-registries",
     "delete-registry",
+    "create-endpoint",
+    "list-endpoints",
+    "get-endpoint",
+    "update-endpoint",
+    "delete-endpoint",
+    "run-job",
+    "get-job",
+    "list-jobs",
+    "cancel-job",
+    "purge-endpoint-queue",
 }
 
 
@@ -148,7 +158,7 @@ async def test_mcp_server_registers_all_13_tools_and_executes_end_to_end(
     tools = await mcp.list_tools()
     tool_by_name = {t.name: t for t in tools}
     assert set(tool_by_name.keys()) == EXPECTED_TOOLS
-    assert len(tool_by_name) == 28
+    assert len(tool_by_name) == 38
 
     # Verify read-only vs destructive annotations
     assert tool_by_name["get-capacity"].annotations.read_only_hint is True

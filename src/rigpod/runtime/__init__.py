@@ -12,6 +12,7 @@ from rigpod.runtime.base import (
     LogsResult,
     RuntimeInfo,
     VolumeBind,
+    WorkerContainerSpec,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "LogsResult",
     "RuntimeInfo",
     "VolumeBind",
+    "WorkerContainerSpec",
 ]

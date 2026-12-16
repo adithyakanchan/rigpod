@@ -16,7 +16,7 @@ from typing import Any
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
-from docker.types import DeviceRequest, LogConfig
+from docker.types import DeviceRequest, IPAMConfig, IPAMPool, LogConfig
 
 from rigpod.errors import ConflictError, RigpodError, ServiceUnavailableError
 from rigpod.models import PortMapping, PullProgress, parse_port_spec
@@ -30,12 +30,15 @@ from rigpod.runtime.base import (
     ExecResult,
     LogsResult,
     RuntimeInfo,
+    WorkerContainerSpec,
 )
 
 logger = logging.getLogger(__name__)
 
 MANAGED_LABEL = "rigpod.managed"
 POD_ID_LABEL = "rigpod.pod_id"
+WORKER_ID_LABEL = "rigpod.worker_id"
+ENDPOINT_ID_LABEL = "rigpod.endpoint_id"
 KEEP_ALIVE_CMD = [
     "sh",
     "-c",
@@ -220,6 +223,7 @@ def _container_to_state(
     *,
     ports_spec: list[str] | None = None,
     ssh_host: str | None = None,
+    network_name: str | None = None,
 ) -> ContainerState:
     attrs = container.attrs or {}
     state = attrs.get("State") or {}
@@ -236,10 +240,24 @@ def _container_to_state(
     if finished_at and str(finished_at).startswith("0001-01-01"):
         finished_at = None
     name = (attrs.get("Name") or container.name or "").lstrip("/")
+
+    container_ip: str | None = None
+    networks = (attrs.get("NetworkSettings") or {}).get("Networks") or {}
+    if network_name and network_name in networks:
+        container_ip = networks[network_name].get("IPAddress") or None
+    elif networks:
+        for net_info in networks.values():
+            if net_info.get("IPAddress"):
+                container_ip = net_info["IPAddress"]
+                break
+
     return ContainerState(
         container_id=container.id,
         container_name=name,
         pod_id=labels.get(POD_ID_LABEL),
+        worker_id=labels.get(WORKER_ID_LABEL),
+        endpoint_id=labels.get(ENDPOINT_ID_LABEL),
+        container_ip=container_ip,
         status=status,
         running=running,
         exit_code=int(exit_code) if exit_code is not None else None,
@@ -480,6 +498,7 @@ class DockerRuntime:
         if security_opt:
             create_kwargs["security_opt"] = security_opt
 
+        container = None
         try:
             container = client.containers.create(**create_kwargs)
             container.start()
@@ -488,11 +507,218 @@ class DockerRuntime:
                 container, ports_spec=spec.ports_spec, ssh_host=self._ssh_host
             )
         except APIError as exc:
+            if container is not None:
+                try:
+                    container.remove(force=True)
+                except Exception:
+                    pass
             raise RigpodError(
                 f"Docker failed to start container for pod {spec.pod_id}: {exc.explanation or exc}",
                 status_code=500,
                 code="container_start_failed",
             ) from exc
+
+    def ensure_serverless_network(
+        self,
+        *,
+        network_name: str,
+        bridge_name: str,
+        subnet: str,
+        gateway: str,
+    ) -> str:
+        """Create or validate the rigpod-managed Docker bridge network (fixed bridge name, ICC disabled)."""
+        client = self._get_client()
+        try:
+            net = client.networks.get(network_name)
+            net.reload()
+            attrs = net.attrs or {}
+            driver = attrs.get("Driver")
+            opts = attrs.get("Options") or {}
+            ipam_cfgs = (attrs.get("IPAM") or {}).get("Config") or []
+            cur_gw = ipam_cfgs[0].get("Gateway") if ipam_cfgs else None
+            cur_sub = ipam_cfgs[0].get("Subnet") if ipam_cfgs else None
+            if (
+                driver == "bridge"
+                and cur_gw == gateway
+                and cur_sub == subnet
+                and opts.get("com.docker.network.bridge.name") == bridge_name
+                and opts.get("com.docker.network.bridge.enable_icc") == "false"
+            ):
+                return gateway
+            # Validate existing network if owned by rigpod; if misconfigured and empty, recreate
+            labels = attrs.get("Labels") or {}
+            if labels.get(MANAGED_LABEL) == "true" and not (attrs.get("Containers") or {}):
+                net.remove()
+            elif cur_gw:
+                return str(cur_gw)
+        except NotFound:
+            pass
+
+        ipam_pool = IPAMPool(subnet=subnet, gateway=gateway)
+        ipam_cfg = IPAMConfig(pool_configs=[ipam_pool])
+        try:
+            net = client.networks.create(
+                name=network_name,
+                driver="bridge",
+                ipam=ipam_cfg,
+                options={
+                    "com.docker.network.bridge.name": bridge_name,
+                    "com.docker.network.bridge.enable_icc": "false",
+                },
+                labels={MANAGED_LABEL: "true"},
+            )
+            net.reload()
+            ipam_cfgs = ((net.attrs or {}).get("IPAM") or {}).get("Config") or []
+            return str(ipam_cfgs[0].get("Gateway") if ipam_cfgs else gateway)
+        except APIError as exc:
+            raise RigpodError(
+                f"Failed to create serverless Docker bridge network {network_name!r} "
+                f"({bridge_name}, {subnet}): {exc.explanation or exc}",
+                status_code=500,
+                code="network_setup_failed",
+            ) from exc
+
+    def create_and_start_worker_container(
+        self, spec: WorkerContainerSpec
+    ) -> ContainerState:
+        """Start an unmodified serverless worker container (preserves image CMD/ENTRYPOINT/WORKDIR)."""
+        client = self._get_client()
+
+        env = dict(spec.env)
+        if not spec.gpu_uuids:
+            env["NVIDIA_VISIBLE_DEVICES"] = "void"
+
+        selinux = is_selinux_enforcing()
+        volumes: dict[str, dict[str, str]] = {}
+        for svol in spec.shared_volumes:
+            sv_path = Path(svol.host_path)
+            sv_path.mkdir(parents=True, exist_ok=True)
+            os.chmod(sv_path, 0o777)
+            base_mode = "ro" if svol.read_only else "rw"
+            sv_mode = f"{base_mode},z" if selinux else base_mode
+            volumes[str(sv_path)] = {"bind": svol.container_path, "mode": sv_mode}
+
+        device_requests: list[DeviceRequest] = []
+        if spec.gpu_uuids:
+            if spec.use_cdi:
+                device_requests.append(
+                    DeviceRequest(
+                        driver="cdi",
+                        device_ids=[f"nvidia.com/gpu={u}" for u in spec.gpu_uuids],
+                    )
+                )
+            else:
+                device_requests.append(
+                    DeviceRequest(
+                        driver="nvidia",
+                        device_ids=list(spec.gpu_uuids),
+                        capabilities=[["gpu"]],
+                    )
+                )
+
+        security_opt = ["no-new-privileges:true"] if spec.no_new_privileges else None
+        nano_cpus = int(spec.cpu_count * 1_000_000_000) if spec.cpu_count else None
+        mem_limit = f"{spec.memory_limit_mb}m" if spec.memory_limit_mb else None
+
+        create_kwargs: dict[str, Any] = {
+            "image": spec.image,
+            "name": spec.container_name,
+            "environment": env,
+            "volumes": volumes or None,
+            "network": spec.network_name,
+            "shm_size": f"{spec.shm_size_mb}m",
+            "mem_limit": mem_limit,
+            "nano_cpus": nano_cpus,
+            "pids_limit": spec.pids_limit,
+            "init": True,
+            "privileged": False,
+            "restart_policy": {"Name": "no"},
+            "log_config": LogConfig(
+                type="json-file",
+                config={
+                    "max-size": spec.log_max_size,
+                    "max-file": spec.log_max_file,
+                },
+            ),
+            "labels": {
+                MANAGED_LABEL: "true",
+                WORKER_ID_LABEL: spec.worker_id,
+                ENDPOINT_ID_LABEL: spec.endpoint_id,
+            },
+            "detach": True,
+        }
+        # Only override CMD or WORKDIR if explicitly specified on the endpoint!
+        if spec.command is not None:
+            create_kwargs["command"] = spec.command
+        if spec.workdir is not None:
+            create_kwargs["working_dir"] = spec.workdir
+        if device_requests:
+            create_kwargs["device_requests"] = device_requests
+        if security_opt:
+            create_kwargs["security_opt"] = security_opt
+
+        container = None
+        try:
+            container = client.containers.create(**create_kwargs)
+            container.start()
+            container.reload()
+            return _container_to_state(
+                container, ssh_host=self._ssh_host, network_name=spec.network_name
+            )
+        except APIError as exc:
+            if container is not None:
+                try:
+                    container.remove(force=True)
+                except Exception:
+                    pass
+            raise RigpodError(
+                f"Docker failed to start worker container {spec.worker_id}: {exc.explanation or exc}",
+                status_code=500,
+                code="worker_start_failed",
+            ) from exc
+
+    def check_bridge_reachability(
+        self,
+        *,
+        network_name: str,
+        gateway_ip: str,
+        port: int,
+        preferred_image: str | None = None,
+    ) -> tuple[bool, str]:
+        """Verify a container on `network_name` can reach the host callback server on gateway_ip:port."""
+        img = self._pick_helper_image(preferred_image)
+        if not img:
+            return False, "No local image available for bridge reachability probe"
+        client = self._get_client()
+        probe_script = (
+            f"if command -v python3 >/dev/null 2>&1; then "
+            f"python3 -c \"import urllib.request; print(urllib.request.urlopen('http://{gateway_ip}:{port}/worker/health', timeout=4).read().decode())\"; "
+            f"elif command -v wget >/dev/null 2>&1; then "
+            f"wget -qO- -T 4 http://{gateway_ip}:{port}/worker/health; "
+            f"elif command -v curl >/dev/null 2>&1; then "
+            f"curl -fsS --max-time 4 http://{gateway_ip}:{port}/worker/health; "
+            f"else echo NO_HTTP_CLIENT; exit 1; fi"
+        )
+        try:
+            out = client.containers.run(
+                img,
+                entrypoint=["sh", "-c"],
+                command=[probe_script],
+                network=network_name,
+                privileged=False,
+                remove=True,
+                stderr=True,
+            )
+            txt = out.decode("utf-8", errors="replace").strip()
+            if "ok" in txt.lower():
+                return True, f"Bridge reachable at http://{gateway_ip}:{port}"
+            return False, f"Unexpected probe response: {txt}"
+        except Exception as exc:
+            return (
+                False,
+                f"Worker containers on {network_name} cannot reach http://{gateway_ip}:{port} ({exc}). "
+                f"Check host firewall rules on the rigpod bridge interface.",
+            )
 
     def start_container(self, container_id: str) -> ContainerState:
         client = self._get_client()
@@ -1207,10 +1433,17 @@ exit 127
                 cid = str(actor.get("ID") or ev.get("id") or "")
                 attrs = actor.get("Attributes") or {}
                 pod_id = attrs.get(POD_ID_LABEL)
+                worker_id = attrs.get(WORKER_ID_LABEL)
+                endpoint_id = attrs.get(ENDPOINT_ID_LABEL)
                 ec_raw = attrs.get("exitCode")
                 ec = int(ec_raw) if ec_raw is not None and str(ec_raw).lstrip("-").isdigit() else None
                 yield ContainerEvent(
-                    action=action, container_id=cid, pod_id=pod_id, exit_code=ec
+                    action=action,
+                    container_id=cid,
+                    pod_id=pod_id,
+                    exit_code=ec,
+                    worker_id=worker_id,
+                    endpoint_id=endpoint_id,
                 )
         finally:
             try:

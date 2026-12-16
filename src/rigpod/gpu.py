@@ -207,13 +207,17 @@ class NvmlGpuProvider:
 
 def raw_gpu_to_info(
     raw: RawGpuInfo,
-    allocations: list[tuple[str, bool]] | None = None,
+    allocations: list[tuple[str, str, bool]] | None = None,
+    *,
+    reclaimable: bool = False,
 ) -> GpuInfo:
+    """Convert raw NVML info + [(owner_type, owner_id, is_shared), ...] into GpuInfo."""
     entries = allocations or []
-    pod_ids = [pid for pid, _ in entries]
+    pod_ids = [oid for otype, oid, _ in entries if otype == "pod"]
+    worker_ids = [oid for otype, oid, _ in entries if otype == "worker"]
     if not entries:
         sharing_mode = "free"
-    elif any(not sh for _, sh in entries):
+    elif any(not sh for _, _, sh in entries):
         sharing_mode = "exclusive"
     else:
         sharing_mode = "shared"
@@ -228,6 +232,8 @@ def raw_gpu_to_info(
         temperatureC=raw.temperature_c,
         allocatedPodId=pod_ids[0] if pod_ids else None,
         allocatedPodIds=pod_ids,
+        allocatedWorkerIds=worker_ids,
+        reclaimable=reclaimable,
         sharingMode=sharing_mode,
         externalProcesses=raw.external_processes,
         cdiAvailable=raw.cdi_available,

@@ -18,7 +18,9 @@ from rigpod.db import StateDB
 from rigpod.errors import RigpodError
 from rigpod.gpu import NvmlGpuProvider
 from rigpod.models import (
+    CancelJobResponse,
     CapacityResponse,
+    CreateEndpointRequest,
     CreatePodRequest,
     CreateRegistryRequest,
     CreateSecretRequest,
@@ -26,18 +28,23 @@ from rigpod.models import (
     CreateVolumeRequest,
     DeletePodResponse,
     DeleteVolumeResponse,
+    EndpointResponse,
     ExecPodRequest,
     ExecPodResponse,
+    JobResponse,
     PodLogsResponse,
     PodResponse,
     ProcessResponse,
+    PurgeQueueResponse,
     RegistryMetadataResponse,
+    RunJobRequest,
     SecretMetadataResponse,
     StartPodRequest,
     StartProcessRequest,
     StopPodRequest,
     StopProcessRequest,
     TemplateResponse,
+    UpdateEndpointRequest,
     UpdatePodRequest,
     VolumeResponse,
 )
@@ -222,6 +229,66 @@ def create_app(service: RigpodService) -> FastAPI:
     @app.delete("/v1/registries/{registry_id}")
     async def delete_registry(registry_id: str) -> dict[str, object]:
         return await service.delete_registry(registry_id)
+
+    # ------------------------------------------------------------------
+    # Step 4: Serverless Endpoints & Jobs
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/endpoints", response_model=EndpointResponse, status_code=201)
+    async def create_endpoint(req: CreateEndpointRequest) -> EndpointResponse:
+        return await service.serverless.create_endpoint(req)
+
+    @app.get("/v1/endpoints", response_model=list[EndpointResponse])
+    async def list_endpoints() -> list[EndpointResponse]:
+        return await service.serverless.list_endpoints()
+
+    @app.get("/v1/endpoints/{endpoint_id}", response_model=EndpointResponse)
+    async def get_endpoint(endpoint_id: str) -> EndpointResponse:
+        return await service.serverless.get_endpoint(endpoint_id)
+
+    @app.patch("/v1/endpoints/{endpoint_id}", response_model=EndpointResponse)
+    async def update_endpoint(
+        endpoint_id: str, req: UpdateEndpointRequest
+    ) -> EndpointResponse:
+        return await service.serverless.update_endpoint(endpoint_id, req)
+
+    @app.delete("/v1/endpoints/{endpoint_id}")
+    async def delete_endpoint(endpoint_id: str) -> dict[str, object]:
+        return await service.serverless.delete_endpoint(endpoint_id)
+
+    @app.post("/v1/endpoints/{endpoint_id}/run", response_model=JobResponse, status_code=201)
+    async def run_job(endpoint_id: str, req: RunJobRequest) -> JobResponse:
+        return await service.serverless.run_job(endpoint_id, req)
+
+    @app.get("/v1/endpoints/{endpoint_id}/jobs", response_model=list[JobResponse])
+    async def list_jobs(
+        endpoint_id: str,
+        status: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[JobResponse]:
+        return await service.serverless.list_jobs(endpoint_id, status=status, limit=limit)
+
+    @app.get("/v1/endpoints/{endpoint_id}/jobs/{job_id}", response_model=JobResponse)
+    async def get_job(
+        endpoint_id: str,
+        job_id: str,
+        sinceSeq: int | None = Query(default=None, ge=0),
+        maxOutputChars: int | None = Query(default=None, ge=256),
+    ) -> JobResponse:
+        return await service.serverless.get_job(
+            endpoint_id, job_id, since_seq=sinceSeq, max_output_chars=maxOutputChars
+        )
+
+    @app.post(
+        "/v1/endpoints/{endpoint_id}/jobs/{job_id}/cancel",
+        response_model=CancelJobResponse,
+    )
+    async def cancel_job(endpoint_id: str, job_id: str) -> CancelJobResponse:
+        return await service.serverless.cancel_job(endpoint_id, job_id)
+
+    @app.post("/v1/endpoints/{endpoint_id}/purge-queue", response_model=PurgeQueueResponse)
+    async def purge_endpoint_queue(endpoint_id: str) -> PurgeQueueResponse:
+        return await service.serverless.purge_endpoint_queue(endpoint_id)
 
     return app
 

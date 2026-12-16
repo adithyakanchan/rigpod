@@ -2,6 +2,21 @@
 
 All notable changes to `rigpod` will be documented in this file.
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- **Local Serverless GPU Endpoints (Step 4)**:
+  - Unified GPU reservation schema (`gpu_reservations` with `owner_type` + `owner_id`, `PRAGMA user_version` + automatic pre-migration DB backup) and unified FIFO scheduling with anti-starvation and transactional idle-worker GPU preemption (`reclaimableGpuCount` in `get-capacity`).
+  - Dedicated `WorkerContainerSpec` preserving unmodified image `WORKDIR`/`CMD`/`ENTRYPOINT` with `no_new_privileges=True` by default and no implicit `/workspace` shadowing.
+  - **`http` worker mode**: health polling, strict non-redirect/no-proxy dispatch, streaming payload byte caps, and worker recycle on cancel/timeout.
+  - **`sdk` worker mode**: isolated Docker bridge (`rigpod0`, `enable_icc=false`) and dedicated callback ASGI server with SHA-256 per-worker tokens, peer-IP enforcement, attempt-scoped callbacks (`attempt_id` → `job_id`), `429` draining backoff, persistent `job-stop` redelivery + 15s grace recycle, byte-capped streaming chunks, startup fitness-check handling, crash-loop backoff (`UNHEALTHY` after 3 crashes), and deterministic recycle-on-restart.
+  - 10 new MCP tools (`create-endpoint`, `list-endpoints`, `get-endpoint`, `update-endpoint`, `delete-endpoint`, `run-job`, `get-job`, `list-jobs`, `cancel-job`, `purge-endpoint-queue` — 38 tools total), matching REST API endpoints, and `rigpod endpoints` / `rigpod jobs` CLI groups.
+
+### Fixed
+- Prevented queued stopped pod containers from being promoted onto a different physical GPU UUID without explicit recreation.
+- Serialized reconciler runs with an `asyncio.Lock` and ensured partial containers are removed if `docker.start()` fails.
+- Enforced registry host matching for explicit `registryId` and endpoint reference protection in `delete-volume`, `delete-secret`, and `delete-registry`.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

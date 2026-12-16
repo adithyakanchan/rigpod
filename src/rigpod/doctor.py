@@ -415,4 +415,28 @@ def run_doctor(
             )
         )
 
+    # 11. Serverless bridge & firewall advisory (for SDK mode callbacks)
+    if docker_ok:
+        rc_net, _ = _run_cmd(["docker", "network", "inspect", config.serverless_network_name])
+        ufw_bin = shutil.which("ufw")
+        ufw_note = ""
+        if ufw_bin:
+            rc_ufw, out_ufw = _run_cmd(["ufw", "status"])
+            if rc_ufw == 0 and "status: active" in out_ufw.lower():
+                ufw_note = (
+                    f" (UFW is active; if SDK-mode serverless workers cannot reach callback port "
+                    f"{config.serverless_callback_port}, allow traffic on interface {config.serverless_bridge_name}: "
+                    f"`sudo ufw allow in on {config.serverless_bridge_name} to {config.serverless_gateway} port {config.serverless_callback_port} proto tcp`)"
+                )
+        results.append(
+            CheckResult(
+                name="Serverless bridge",
+                status="ok",
+                detail=(
+                    f"Network {config.serverless_network_name} ({config.serverless_bridge_name}, "
+                    f"{config.serverless_subnet}) {'present' if rc_net == 0 else 'will be created on demand'}{ufw_note}"
+                ),
+            )
+        )
+
     return results

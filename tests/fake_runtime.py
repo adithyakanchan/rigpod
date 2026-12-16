@@ -29,6 +29,7 @@ from rigpod.runtime.base import (
     ExecResult,
     LogsResult,
     RuntimeInfo,
+    WorkerContainerSpec,
 )
 
 
@@ -48,7 +49,7 @@ class FakeProcess:
 
 @dataclass
 class FakeContainer:
-    spec: ContainerSpec
+    spec: ContainerSpec | WorkerContainerSpec
     container_id: str
     status: str = "running"
     running: bool = True
@@ -59,6 +60,7 @@ class FakeContainer:
     logs: str = "container started\n"
     processes: dict[str, FakeProcess] = field(default_factory=dict)
     managed: bool = True
+    container_ip: str | None = None
 
 
 class FakeGpuProvider:
@@ -134,12 +136,16 @@ class FakeRuntime:
         self.exec_times_out: bool = False
         self.next_pid: int = 100
         self.created_specs: list[ContainerSpec] = []
+        self.created_worker_specs: list[WorkerContainerSpec] = []
         self.cleaned_workspaces: list[str] = []
         self.pull_auth_configs: list[tuple[str, dict[str, str] | None]] = []
         self.ssh_available: bool = True
         self.jupyter_available: bool = True
         self.ssh_calls: list[tuple[str, str]] = []
         self.jupyter_calls: list[tuple[str, str]] = []
+        self.worker_container_ip: str = "172.30.240.10"
+        self.bridge_reachable: bool = True
+        self.network_ensured_count: int = 0
         self._lock = threading.RLock()
 
     def info(self) -> RuntimeInfo:
@@ -196,7 +202,7 @@ class FakeRuntime:
 
     def _to_state(self, fc: FakeContainer) -> ContainerState:
         ports: list[PortMapping] = []
-        if fc.running:
+        if isinstance(fc.spec, ContainerSpec) and fc.running:
             for idx, pspec in enumerate(fc.spec.ports_spec):
                 cport, proto, stype = parse_port_spec(pspec)
                 hport = 32000 + idx
@@ -218,10 +224,14 @@ class FakeRuntime:
                         sshTunnelCommand=tunnel,
                     )
                 )
+        is_worker = isinstance(fc.spec, WorkerContainerSpec)
         return ContainerState(
             container_id=fc.container_id,
             container_name=fc.spec.container_name,
-            pod_id=fc.spec.pod_id if fc.managed else None,
+            pod_id=(fc.spec.pod_id if (fc.managed and not is_worker) else None),
+            worker_id=(fc.spec.worker_id if (fc.managed and is_worker) else None),
+            endpoint_id=(fc.spec.endpoint_id if (fc.managed and is_worker) else None),
+            container_ip=fc.container_ip,
             status=fc.status,
             running=fc.running,
             exit_code=fc.exit_code,
@@ -230,6 +240,48 @@ class FakeRuntime:
             oom_killed=fc.oom_killed,
             ports=ports,
         )
+
+    def ensure_serverless_network(
+        self,
+        *,
+        network_name: str,
+        bridge_name: str,
+        subnet: str,
+        gateway: str,
+    ) -> str:
+        self.network_ensured_count += 1
+        return gateway
+
+    def create_and_start_worker_container(
+        self, spec: WorkerContainerSpec
+    ) -> ContainerState:
+        with self._lock:
+            effective_spec = spec
+            if not spec.gpu_uuids:
+                effective_env = dict(spec.env)
+                effective_env["NVIDIA_VISIBLE_DEVICES"] = "void"
+                effective_spec = WorkerContainerSpec(**{**spec.__dict__, "env": effective_env})
+            self.created_worker_specs.append(effective_spec)
+            cid = f"fake-wrk-{uuid.uuid4().hex[:10]}"
+            fc = FakeContainer(
+                spec=effective_spec,
+                container_id=cid,
+                container_ip=self.worker_container_ip,
+            )
+            self.containers[cid] = fc
+            return self._to_state(fc)
+
+    def check_bridge_reachability(
+        self,
+        *,
+        network_name: str,
+        gateway_ip: str,
+        port: int,
+        preferred_image: str | None = None,
+    ) -> tuple[bool, str]:
+        if self.bridge_reachable:
+            return True, f"Fake bridge reachable at {gateway_ip}:{port}"
+        return False, "Fake bridge unreachable"
 
     def create_and_start_container(self, spec: ContainerSpec) -> ContainerState:
         with self._lock:

@@ -59,6 +59,17 @@ class RigpodConfig:
     helper_image: str = "alpine:3.20"
     gpu_probe_timeout_seconds: int = 15
     default_ssh_public_key: str | None = None
+    serverless_bridge_name: str = "rigpod0"
+    serverless_network_name: str = "rigpod-serverless"
+    serverless_subnet: str = "172.30.240.0/24"
+    serverless_gateway: str = "172.30.240.1"
+    serverless_callback_port: int = 18787
+    serverless_max_payload_bytes: int = 10 * 1024 * 1024
+    serverless_max_queued_jobs_per_endpoint: int = 1000
+    serverless_max_total_workers: int = 16
+    serverless_min_residency_seconds: int = 30
+    serverless_cancel_grace_seconds: int = 15
+    serverless_autoscale_interval_seconds: float = 2.0
     extra_mounts: list[ExtraMount] = field(default_factory=list)
 
     @property
@@ -150,6 +161,30 @@ class RigpodConfig:
         default_ssh_pub = os.environ.get("RIGPOD_SSH_PUBLIC_KEY") or _get(
             "default_ssh_public_key", None
         )
+        sl_bridge = str(
+            os.environ.get("RIGPOD_SERVERLESS_BRIDGE_NAME")
+            or _get("serverless_bridge_name", "rigpod0")
+        )
+        sl_net = str(
+            os.environ.get("RIGPOD_SERVERLESS_NETWORK_NAME")
+            or _get("serverless_network_name", "rigpod-serverless")
+        )
+        sl_subnet = str(
+            os.environ.get("RIGPOD_SERVERLESS_SUBNET")
+            or _get("serverless_subnet", "172.30.240.0/24")
+        )
+        sl_gateway = str(
+            os.environ.get("RIGPOD_SERVERLESS_GATEWAY")
+            or _get("serverless_gateway", "172.30.240.1")
+        )
+        sl_port = int(
+            os.environ.get("RIGPOD_SERVERLESS_CALLBACK_PORT")
+            or _get("serverless_callback_port", 18787)
+        )
+        sl_max_bytes = int(
+            os.environ.get("RIGPOD_SERVERLESS_MAX_PAYLOAD_BYTES")
+            or _get("serverless_max_payload_bytes", 10 * 1024 * 1024)
+        )
 
         return cls(
             data_root=Path(data_root_val).expanduser() if data_root_val else default_data_root(),
@@ -166,5 +201,11 @@ class RigpodConfig:
             reconcile_interval_seconds=reconcile_interval,
             helper_image=helper_image,
             default_ssh_public_key=str(default_ssh_pub) if default_ssh_pub else None,
+            serverless_bridge_name=sl_bridge,
+            serverless_network_name=sl_net,
+            serverless_subnet=sl_subnet,
+            serverless_gateway=sl_gateway,
+            serverless_callback_port=sl_port,
+            serverless_max_payload_bytes=sl_max_bytes,
             extra_mounts=extra_mounts,
         )

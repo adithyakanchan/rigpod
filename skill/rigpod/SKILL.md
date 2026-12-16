@@ -41,3 +41,16 @@ description: Run GPU pods and training/inference jobs on your local Linux GPU ma
    - Before deleting a pod, fetch any needed files from `/workspace` (via `exec-pod` for small text/JSON or `rigpod cp <pod>:/workspace/... <local>` for binary checkpoints).
    - `stop-pod` releases the GPU (and promotes queued pods) while keeping the container disk and `/workspace` intact.
    - `delete-pod` permanently removes the container AND `/workspace` (shared volumes are NOT deleted). Always confirm results are saved first.
+
+## Local Serverless Workflow (Scale-to-Zero Endpoints)
+
+Use serverless endpoints when you want on-demand JSON inference or to multiplex multiple GPU models on one GPU without manually stopping/starting pods:
+
+1. Check `get-capacity` (note `reclaimableGpuCount` — GPUs held only by idle scale-to-zero workers can be reclaimed immediately).
+2. Create an endpoint with `create-endpoint`:
+   - Choose `workerMode: "http"` for standard HTTP inference servers (set `httpPort`, `httpHealthPath`, `httpInvokePath`) or `workerMode: "sdk"` for pull-based serverless worker images.
+   - Attach a shared volume for HuggingFace / model weights so cold starts don't re-download weights.
+   - Keep `minWorkers: 0` on single-GPU hosts so idle workers scale to zero and can be preempted by pods or other endpoints.
+3. Submit work with `run-job` (pass `waitSeconds` up to `45` for fast sync responses, or omit it for async).
+4. Poll status, progress, output, and incremental stream chunks with `get-job` (pass `sinceSeq: 0`, then `nextSinceSeq`).
+5. Cancel stuck/unwanted jobs with `cancel-job` or clear a backlog with `purge-endpoint-queue`.

@@ -39,8 +39,10 @@ jobs:
           enable-cache: true
       - name: Install dependencies
         run: uv sync --python 3.12 --extra dev
-      - name: Pre-pull alpine:3.20
-        run: docker pull alpine:3.20
+      - name: Pre-pull test images
+        run: |
+          docker pull alpine:3.20
+          docker pull python:3.12-alpine
       - name: Run real Docker integration tests
         env:
           RIGPOD_DOCKER_TESTS: "1"

@@ -184,7 +184,8 @@ def capacity(ctx: click.Context, as_json: bool) -> None:
     click.echo(
         f"Docker: {'ok ' + (data.get('dockerVersion') or '') if data['dockerAvailable'] else 'unavailable'}  "
         f"CDI: {'yes' if data['cdiAvailable'] else 'no'}  "
-        f"Pods: {data['activePodCount']} active, {data.get('queuedPodCount', 0)} queued / {data['totalPodCount']} total"
+        f"Pods: {data['activePodCount']} active, {data.get('queuedPodCount', 0)} queued / {data['totalPodCount']} total  "
+        f"Serverless: {data.get('endpointCount', 0)} endpoints, {data.get('activeWorkerCount', 0)} workers"
     )
     dd = data["dataDisk"]
     click.echo(f"Data disk ({dd['path']}): {dd['freeGb']} GB free / {dd['totalGb']} GB total")
@@ -195,11 +196,15 @@ def capacity(ctx: click.Context, as_json: bool) -> None:
     if not gpus:
         click.echo("GPUs: none detected")
     else:
-        click.echo(f"GPUs ({data['freeGpuCount']}/{data['totalGpuCount']} free):")
+        reclaim = data.get("reclaimableGpuCount", 0)
+        reclaim_note = f", {reclaim} reclaimable" if reclaim else ""
+        click.echo(f"GPUs ({data['freeGpuCount']}/{data['totalGpuCount']} free{reclaim_note}):")
         for g in gpus:
             mode = g.get("sharingMode") or "free"
-            pids = g.get("allocatedPodIds") or []
-            alloc = f"{mode} ({', '.join(pids)})" if pids else "free"
+            holders = list(g.get("allocatedPodIds") or []) + list(g.get("allocatedWorkerIds") or [])
+            alloc = f"{mode} ({', '.join(holders)})" if holders else "free"
+            if g.get("reclaimable"):
+                alloc += " [reclaimable]"
             ext = f" ext_procs={len(g['externalProcesses'])}" if g.get("externalProcesses") else ""
             click.echo(
                 f"  [{g['index']}] {g['name']} ({g['uuid']}) "
@@ -1021,3 +1026,311 @@ def registries_delete(ctx: click.Context, registry_id: str) -> None:
     client = _client_from_ctx(ctx)
     data = _handle_api_call(client.request_sync, "DELETE", f"/v1/registries/{registry_id}")
     click.echo(f"Deleted registry {data['registryId']} ({data['name']})")
+
+
+# ------------------------------------------------------------------
+# Step 4: Serverless Endpoints & Jobs
+# ------------------------------------------------------------------
+
+
+@main.group()
+def endpoints() -> None:
+    """Manage local serverless GPU/CPU endpoints."""
+
+
+@endpoints.command("create")
+@click.option("--name", required=True)
+@click.option("--image", default=None)
+@click.option("--template", "template_id", default=None)
+@click.option("--description", default=None)
+@click.option("--mode", "worker_mode", type=click.Choice(["http", "sdk"]), default="sdk", show_default=True)
+@click.option("--gpu-count", type=int, default=None)
+@click.option("--gpu-shared", is_flag=True, default=None)
+@click.option("--workdir", default=None)
+@click.option("--env", "env_pairs", multiple=True)
+@click.option("--secret", "secret_names", multiple=True)
+@click.option("--volume", "volumes", multiple=True, help="<vol>:<mount_path>[:ro|rw]")
+@click.option("--registry", "registry_id", default=None)
+@click.option("--http-port", type=int, default=8000, show_default=True)
+@click.option("--http-health-path", default="/health", show_default=True)
+@click.option("--http-invoke-path", default="/invoke", show_default=True)
+@click.option("--http-envelope", type=click.Choice(["raw", "job"]), default="raw", show_default=True)
+@click.option("--min-workers", type=int, default=0, show_default=True)
+@click.option("--max-workers", type=int, default=1, show_default=True)
+@click.option("--idle-timeout", type=int, default=120, show_default=True)
+@click.option("--startup-timeout", type=int, default=600, show_default=True)
+@click.option("--execution-timeout", type=int, default=600, show_default=True)
+@click.option("--max-retries", type=int, default=0, show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.argument("command", nargs=-1)
+@click.pass_context
+def endpoints_create(
+    ctx: click.Context,
+    name: str,
+    image: str | None,
+    template_id: str | None,
+    description: str | None,
+    worker_mode: str,
+    gpu_count: int | None,
+    gpu_shared: bool | None,
+    workdir: str | None,
+    env_pairs: tuple[str, ...],
+    secret_names: tuple[str, ...],
+    volumes: tuple[str, ...],
+    registry_id: str | None,
+    http_port: int,
+    http_health_path: str,
+    http_invoke_path: str,
+    http_envelope: str,
+    min_workers: int,
+    max_workers: int,
+    idle_timeout: int,
+    startup_timeout: int,
+    execution_timeout: int,
+    max_retries: int,
+    as_json: bool,
+    command: tuple[str, ...],
+) -> None:
+    """Create a local serverless endpoint."""
+    payload: dict[str, Any] = {
+        "name": name,
+        "workerMode": worker_mode,
+        "httpPort": http_port,
+        "httpHealthPath": http_health_path,
+        "httpInvokePath": http_invoke_path,
+        "httpEnvelope": http_envelope,
+        "minWorkers": min_workers,
+        "maxWorkers": max_workers,
+        "idleTimeoutSeconds": idle_timeout,
+        "startupTimeoutSeconds": startup_timeout,
+        "executionTimeoutSeconds": execution_timeout,
+        "maxRetries": max_retries,
+    }
+    if image is not None:
+        payload["image"] = image
+    if template_id is not None:
+        payload["templateId"] = template_id
+    if description is not None:
+        payload["description"] = description
+    if gpu_count is not None:
+        payload["gpuCount"] = gpu_count
+    if gpu_shared is not None:
+        payload["gpuShared"] = gpu_shared
+    if workdir is not None:
+        payload["workdir"] = workdir
+    if env_pairs:
+        payload["env"] = _parse_env_pairs(env_pairs)
+    if secret_names:
+        payload["secretNames"] = list(secret_names)
+    if volumes:
+        payload["volumes"] = _parse_volume_specs(volumes)
+    if registry_id is not None:
+        payload["registryId"] = registry_id
+    if command:
+        payload["command"] = list(command)
+
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "POST", "/v1/endpoints", json_body=payload)
+    if as_json:
+        _print_json(data)
+    else:
+        click.echo(
+            f"Created endpoint {data['endpointId']} ({data['name']}) mode={data['workerMode']} "
+            f"workers={data['minWorkers']}..{data['maxWorkers']}"
+        )
+        for w in data.get("warnings") or []:
+            click.echo(f"Warning: {w}", err=True)
+
+
+@endpoints.command("list")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def endpoints_list(ctx: click.Context, as_json: bool) -> None:
+    """List serverless endpoints."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "GET", "/v1/endpoints")
+    if as_json:
+        _print_json(data)
+        return
+    if not data:
+        click.echo("No endpoints.")
+        return
+    for ep in data:
+        h = ep.get("health") or {}
+        w_cnt = len(ep.get("workers") or [])
+        click.echo(
+            f"{ep['endpointId']}  {ep['name']:<20}  {ep['status']:<10}  mode={ep['workerMode']}  "
+            f"workers={w_cnt}/{ep['maxWorkers']}  queued={h.get('jobsInQueue', 0)}  image={ep['image']}"
+        )
+
+
+@endpoints.command("get")
+@click.argument("endpoint_id")
+@click.pass_context
+def endpoints_get(ctx: click.Context, endpoint_id: str) -> None:
+    """Get details for a serverless endpoint."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "GET", f"/v1/endpoints/{endpoint_id}")
+    _print_json(data)
+
+
+@endpoints.command("update")
+@click.argument("endpoint_id")
+@click.option("--image", default=None)
+@click.option("--min-workers", type=int, default=None)
+@click.option("--max-workers", type=int, default=None)
+@click.option("--idle-timeout", type=int, default=None)
+@click.option("--reset-health", is_flag=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def endpoints_update(
+    ctx: click.Context,
+    endpoint_id: str,
+    image: str | None,
+    min_workers: int | None,
+    max_workers: int | None,
+    idle_timeout: int | None,
+    reset_health: bool,
+    as_json: bool,
+) -> None:
+    """Update a serverless endpoint."""
+    payload: dict[str, Any] = {"resetHealth": reset_health}
+    if image is not None:
+        payload["image"] = image
+    if min_workers is not None:
+        payload["minWorkers"] = min_workers
+    if max_workers is not None:
+        payload["maxWorkers"] = max_workers
+    if idle_timeout is not None:
+        payload["idleTimeoutSeconds"] = idle_timeout
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(
+        client.request_sync, "PATCH", f"/v1/endpoints/{endpoint_id}", json_body=payload
+    )
+    if as_json:
+        _print_json(data)
+    else:
+        click.echo(f"Updated endpoint {data['endpointId']} (v{data['configVersion']}) status={data['status']}")
+
+
+@endpoints.command("delete")
+@click.argument("endpoint_id")
+@click.pass_context
+def endpoints_delete(ctx: click.Context, endpoint_id: str) -> None:
+    """Delete a serverless endpoint and stop its workers."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "DELETE", f"/v1/endpoints/{endpoint_id}")
+    click.echo(
+        f"Deleted endpoint {data['endpointId']} ({data['name']}): "
+        f"stopped_workers={data['stoppedWorkers']} purged_jobs={data['purgedQueuedJobs']}"
+    )
+
+
+@endpoints.command("purge")
+@click.argument("endpoint_id")
+@click.pass_context
+def endpoints_purge(ctx: click.Context, endpoint_id: str) -> None:
+    """Purge all IN_QUEUE jobs on an endpoint."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "POST", f"/v1/endpoints/{endpoint_id}/purge-queue")
+    click.echo(f"Purged {data['purgedJobCount']} queued job(s) on {data['endpointId']}")
+
+
+@main.group()
+def jobs() -> None:
+    """Submit and manage serverless endpoint jobs."""
+
+
+@jobs.command("run")
+@click.argument("endpoint_id")
+@click.option("--input", "input_json", default="{}", show_default=True, help="JSON input payload")
+@click.option("--wait", "wait_seconds", type=int, default=None, help="Wait up to N seconds (max 45) for completion")
+@click.option("--timeout", "exec_timeout", type=int, default=None)
+@click.option("--request-key", default=None)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def jobs_run(
+    ctx: click.Context,
+    endpoint_id: str,
+    input_json: str,
+    wait_seconds: int | None,
+    exec_timeout: int | None,
+    request_key: str | None,
+    as_json: bool,
+) -> None:
+    """Submit a job to a serverless endpoint."""
+    try:
+        parsed_input = json.loads(input_json)
+    except ValueError as exc:
+        click.echo(f"Invalid --input JSON: {exc}", err=True)
+        sys.exit(2)
+    payload: dict[str, Any] = {"input": parsed_input}
+    if wait_seconds is not None:
+        payload["waitSeconds"] = wait_seconds
+    if exec_timeout is not None:
+        payload["executionTimeoutSeconds"] = exec_timeout
+    if request_key is not None:
+        payload["requestKey"] = request_key
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(
+        client.request_sync, "POST", f"/v1/endpoints/{endpoint_id}/run", json_body=payload
+    )
+    if as_json or wait_seconds:
+        _print_json(data)
+    else:
+        click.echo(f"Submitted job {data['jobId']} status={data['status']}")
+
+
+@jobs.command("get")
+@click.argument("endpoint_id")
+@click.argument("job_id")
+@click.option("--since-seq", type=int, default=None, help="Fetch stream chunks after sequence number")
+@click.pass_context
+def jobs_get(ctx: click.Context, endpoint_id: str, job_id: str, since_seq: int | None) -> None:
+    """Inspect a serverless job."""
+    params = {"sinceSeq": since_seq} if since_seq is not None else None
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(
+        client.request_sync, "GET", f"/v1/endpoints/{endpoint_id}/jobs/{job_id}", params=params
+    )
+    _print_json(data)
+
+
+@jobs.command("list")
+@click.argument("endpoint_id")
+@click.option("--status", default=None)
+@click.option("--limit", type=int, default=50, show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def jobs_list(
+    ctx: click.Context, endpoint_id: str, status: str | None, limit: int, as_json: bool
+) -> None:
+    """List jobs on a serverless endpoint."""
+    params: dict[str, Any] = {"limit": limit}
+    if status:
+        params["status"] = status
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(
+        client.request_sync, "GET", f"/v1/endpoints/{endpoint_id}/jobs", params=params
+    )
+    if as_json:
+        _print_json(data)
+        return
+    if not data:
+        click.echo("No jobs.")
+        return
+    for j in data:
+        click.echo(f"{j['jobId']}  {j['status']:<12}  attempts={j['attempts']}  worker={j.get('workerId') or '-'}")
+
+
+@jobs.command("cancel")
+@click.argument("endpoint_id")
+@click.argument("job_id")
+@click.pass_context
+def jobs_cancel(ctx: click.Context, endpoint_id: str, job_id: str) -> None:
+    """Cancel a queued or running serverless job."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(
+        client.request_sync, "POST", f"/v1/endpoints/{endpoint_id}/jobs/{job_id}/cancel"
+    )
+    click.echo(f"Job {data['jobId']} status={data['status']} ({data.get('note') or ''})")

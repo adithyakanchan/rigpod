@@ -13,3 +13,4 @@ build/
 *.db-shm
 .DS_Store
 PLAN.md
+SERVERLESS_PLAN.md

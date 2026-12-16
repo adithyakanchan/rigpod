@@ -436,6 +436,13 @@ def test_step1_to_step2_sqlite_schema_migration(tmp_path: Path):
         assert pod["gpu_shared"] == 0
         assert pod["volumes_json"] == "[]"
         allocs = db.get_gpu_allocations()
-        assert allocs == {"GPU-1": [("pod-legacy", False)]}
+        assert allocs == {"GPU-1": [("pod", "pod-legacy", False)]}
     finally:
         db.close()
+
+    # Re-opening the migrated DB must be completely idempotent
+    db2 = StateDB(db_path)
+    try:
+        assert db2.get_gpu_allocations() == {"GPU-1": [("pod", "pod-legacy", False)]}
+    finally:
+        db2.close()

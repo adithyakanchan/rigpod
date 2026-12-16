@@ -15,7 +15,7 @@ from typing import Any
 
 from rigpod.config import RigpodConfig
 from rigpod.crypto import SecretBox
-from rigpod.db import StateDB, utc_now_iso
+from rigpod.db import StateDB, image_registry_host, utc_now_iso
 from rigpod.errors import (
     ConflictError,
     InsufficientResourcesError,
@@ -64,6 +64,7 @@ from rigpod.runtime.base import (
     ContainerState,
     VolumeBind,
 )
+from rigpod.serverless import ServerlessManager
 
 logger = logging.getLogger(__name__)
 
@@ -96,23 +97,36 @@ class RigpodService:
         db: StateDB,
         runtime: ContainerRuntime,
         gpu_provider: GpuProvider,
+        *,
+        start_callback_server: bool = True,
     ) -> None:
         self.config = config
         self.db = db
         self.runtime = runtime
         self.gpu_provider = gpu_provider
         self.secret_box = SecretBox(config.master_key_path)
+        self.serverless = ServerlessManager(
+            config=config,
+            db=db,
+            runtime=runtime,
+            gpu_provider=gpu_provider,
+            secret_box=self.secret_box,
+            on_gpu_freed=self._drain_queue,
+            start_callback_server=start_callback_server,
+        )
         self._bg_tasks: dict[str, asyncio.Task[None]] = {}
         self._lifecycle_busy: set[str] = set()
+        self._reconcile_lock = asyncio.Lock()
         self._stop_event = threading.Event()
         self._reconcile_task: asyncio.Task[None] | None = None
         self._event_thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
     async def start(self) -> None:
-        """Start reconciler and Docker event watcher."""
+        """Start reconciler, serverless manager, and Docker event watcher."""
         self._loop = asyncio.get_running_loop()
         self._stop_event.clear()
+        await self.serverless.start()
         await self.reconcile_once(is_startup=True)
         self._reconcile_task = asyncio.create_task(self._periodic_reconcile_loop())
         self._event_thread = threading.Thread(
@@ -123,6 +137,7 @@ class RigpodService:
     async def stop(self) -> None:
         """Stop background loops cleanly."""
         self._stop_event.set()
+        await self.serverless.stop()
         if self._reconcile_task is not None:
             self._reconcile_task.cancel()
             try:
@@ -159,8 +174,13 @@ class RigpodService:
                 docker_disk = None
 
         allocs = self.db.get_gpu_allocations()
-        gpus = [raw_gpu_to_info(g, allocs.get(g.uuid)) for g in raw_gpus]
+        reclaimable_uuids = self.db.get_reclaimable_gpu_uuids()
+        gpus = [
+            raw_gpu_to_info(g, allocs.get(g.uuid), reclaimable=(g.uuid in reclaimable_uuids))
+            for g in raw_gpus
+        ]
         free_gpu_count = sum(1 for g in gpus if g.sharingMode == "free")
+        reclaimable_gpu_count = sum(1 for g in gpus if g.reclaimable)
         pods = self.db.list_pods()
         active_pods = sum(
             1
@@ -173,6 +193,8 @@ class RigpodService:
             )
         )
         queued_pods = sum(1 for p in pods if p["status"] == PodStatus.QUEUED.value)
+        endpoints = self.db.list_endpoints()
+        live_workers = self.db.list_workers(live_only=True)
         cdi_avail = any(g.cdiAvailable for g in gpus) or bool(
             await asyncio.to_thread(self.gpu_provider.detect_cdi_uuids)
         )
@@ -184,6 +206,7 @@ class RigpodService:
             memoryAvailableMb=mem_avail,
             gpus=gpus,
             freeGpuCount=free_gpu_count,
+            reclaimableGpuCount=reclaimable_gpu_count,
             totalGpuCount=len(gpus),
             dockerAvailable=rt_info.docker_available,
             dockerVersion=rt_info.docker_version,
@@ -193,6 +216,8 @@ class RigpodService:
             activePodCount=active_pods,
             queuedPodCount=queued_pods,
             totalPodCount=len(pods),
+            endpointCount=len(endpoints),
+            activeWorkerCount=len(live_workers),
         )
 
     # ------------------------------------------------------------------
@@ -247,10 +272,14 @@ class RigpodService:
                         f"VRAM already in use ({int(free_ratio * 100)}% free){proc_note}."
                     )
             if gpu_shared:
-                others = [p for p, _ in allocs.get(uid, []) if p != pod_id]
+                others = [
+                    f"{ot}:{oid}"
+                    for ot, oid, _ in allocs.get(uid, [])
+                    if not (ot == "pod" and oid == pod_id)
+                ]
                 if others:
                     warnings.append(
-                        f"GPU {uid} is shared with pod(s) {others}; VRAM is not hard-capped per pod and processes can OOM each other."
+                        f"GPU {uid} is shared with {others}; VRAM is not hard-capped per pod and processes can OOM each other."
                     )
         return warnings
 
@@ -260,6 +289,10 @@ class RigpodService:
         reg_row: dict[str, Any] | None = None
         if registry_id:
             reg_row = self.db.get_registry(registry_id)
+            if reg_row["server"].lower() != image_registry_host(image).lower():
+                raise ValidationError(
+                    f"Registry {reg_row['name']!r} ({reg_row['server']}) does not match image registry {image_registry_host(image)!r}."
+                )
         else:
             reg_row = self.db.find_registry_for_image(image)
         if not reg_row:
@@ -412,7 +445,12 @@ class RigpodService:
         )
         registry_id = req.registryId or (tmpl["registry_id"] if tmpl else None)
         if registry_id:
-            registry_id = self.db.get_registry(registry_id)["id"]
+            reg_row = self.db.get_registry(registry_id)
+            if reg_row["server"].lower() != image_registry_host(image).lower():
+                raise ValidationError(
+                    f"Registry {reg_row['name']!r} ({reg_row['server']}) does not match image registry {image_registry_host(image)!r}."
+                )
+            registry_id = reg_row["id"]
 
         merged_env: dict[str, str] = {}
         if tmpl and tmpl["env_json"]:
@@ -511,6 +549,15 @@ class RigpodService:
 
         raw_gpus = await asyncio.to_thread(self.gpu_provider.list_gpus)
         available_uuids = [g.uuid for g in raw_gpus]
+
+        # Preempt idle scale-to-zero serverless workers if needed so pods never wait on idle workers!
+        if gpu_count > 0:
+            await self.serverless.preempt_idle_workers_if_needed(
+                needed_gpu_count=gpu_count,
+                gpu_shared=gpu_shared,
+                available_gpu_uuids=available_uuids,
+                requested_gpu_ids=req.gpuIds,
+            )
 
         pod_id = f"pod-{uuid.uuid4().hex[:10]}"
         workspace_path = str(self.config.workspaces_dir / pod_id)
@@ -938,6 +985,16 @@ class RigpodService:
         raw_gpus = await asyncio.to_thread(self.gpu_provider.list_gpus)
         available_uuids = [g.uuid for g in raw_gpus]
 
+        # Preempt idle scale-to-zero serverless workers BEFORE checking GPU availability!
+        if int(row["gpu_count"]) > 0:
+            target_gpu_ids = req.gpuIds if req.gpuIds is not None else (prev_gpu_ids if not must_recreate and prev_gpu_ids else None)
+            await self.serverless.preempt_idle_workers_if_needed(
+                needed_gpu_count=int(row["gpu_count"]),
+                gpu_shared=effective_shared,
+                available_gpu_uuids=available_uuids,
+                requested_gpu_ids=target_gpu_ids,
+            )
+
         # Check if previously bound GPUs are incompatible with reusing existing container
         if not must_recreate and row["gpu_count"] > 0 and prev_gpu_ids:
             allocs = self.db.get_gpu_allocations()
@@ -946,16 +1003,24 @@ class RigpodService:
                 if u not in available_uuids:
                     prev_blocked = True
                     break
-                others = [(p, sh) for p, sh in allocs.get(u, []) if p != pid]
-                if others and (not effective_shared or any(not sh for _, sh in others)):
+                others = [
+                    (ot, oid, sh)
+                    for ot, oid, sh in allocs.get(u, [])
+                    if not (ot == "pod" and oid == pid)
+                ]
+                if others and (not effective_shared or any(not sh for _, _, sh in others)):
                     prev_blocked = True
                     break
             if prev_blocked:
                 # Check if another GPU could be used (which would require recreate)
                 other_eligible = []
                 for u in available_uuids:
-                    others = [(p, sh) for p, sh in allocs.get(u, []) if p != pid]
-                    if not others or (effective_shared and all(sh for _, sh in others)):
+                    others = [
+                        (ot, oid, sh)
+                        for ot, oid, sh in allocs.get(u, [])
+                        if not (ot == "pod" and oid == pid)
+                    ]
+                    if not others or (effective_shared and all(sh for _, _, sh in others)):
                         other_eligible.append(u)
                 if len(other_eligible) >= row["gpu_count"]:
                     must_recreate = True
@@ -984,6 +1049,7 @@ class RigpodService:
             preferred_gpu_ids=req.gpuIds,
             available_gpu_uuids=available_uuids,
             queue_if_busy=req.queueIfBusy,
+            strict_existing_gpus=(not must_recreate),
         )
         if was_queued:
             qpos = self.db.get_queue_positions()
@@ -1125,7 +1191,7 @@ class RigpodService:
         )
 
     async def _drain_queue(self) -> None:
-        """Promote any queued pods whose GPU requirements can now be satisfied."""
+        """Promote any queued pods whose GPU requirements can now be satisfied, then wake serverless autoscaler."""
         raw_gpus = await asyncio.to_thread(self.gpu_provider.list_gpus)
         available_uuids = [g.uuid for g in raw_gpus]
         claimed = self.db.claim_ready_queued_pods(available_uuids)
@@ -1146,6 +1212,8 @@ class RigpodService:
                 task.add_done_callback(lambda _t, p=pid: self._bg_tasks.pop(p, None))
             else:
                 self._spawn_provision_task(pid)
+        # Wake serverless autoscaler so endpoints can claim newly freed GPUs too
+        asyncio.create_task(self.serverless.autoscale_once())
 
     async def _start_claimed_existing_pod(self, pod_id: str) -> None:
         try:
@@ -1469,12 +1537,13 @@ class RigpodService:
 
     async def delete_volume(self, identifier: str) -> DeleteVolumeResponse:
         row = self.db.get_volume(identifier)
-        attached = self.db.pods_referencing_volume(row["id"])
-        if attached:
+        attached_pods = self.db.pods_referencing_volume(row["id"])
+        attached_eps = self.db.endpoints_referencing_volume(row["id"])
+        if attached_pods or attached_eps:
             raise ConflictError(
-                f"Volume {row['name']!r} ({row['id']}) is still referenced by pod(s): {attached}. "
-                f"Delete or update those pods first.",
-                details={"attachedPodIds": attached},
+                f"Volume {row['name']!r} ({row['id']}) is still referenced by "
+                f"pods={attached_pods}, endpoints={attached_eps}. Delete or update them first.",
+                details={"attachedPodIds": attached_pods, "attachedEndpointIds": attached_eps},
             )
         deleted_dir, removed_bytes = await asyncio.to_thread(
             self.runtime.cleanup_workspace, row["host_path"], None
@@ -1517,6 +1586,12 @@ class RigpodService:
 
     async def delete_secret(self, name: str) -> dict[str, Any]:
         self.db.get_secret(name)
+        eps = self.db.endpoints_referencing_secret(name)
+        if eps:
+            raise ConflictError(
+                f"Secret {name!r} is still referenced by endpoint(s): {eps}. Update or delete those endpoints first.",
+                details={"attachedEndpointIds": eps},
+            )
         self.db.delete_secret(name)
         return {"name": name, "deleted": True}
 
@@ -1542,7 +1617,14 @@ class RigpodService:
         return [self._row_to_registry(r) for r in self.db.list_registries()]
 
     async def delete_registry(self, identifier: str) -> dict[str, Any]:
-        row = self.db.delete_registry(identifier)
+        row = self.db.get_registry(identifier)
+        eps = self.db.endpoints_referencing_registry(row["id"])
+        if eps:
+            raise ConflictError(
+                f"Registry {row['name']!r} ({row['id']}) is still referenced by endpoint(s): {eps}. Update or delete those endpoints first.",
+                details={"attachedEndpointIds": eps},
+            )
+        self.db.delete_registry(row["id"])
         return {"registryId": row["id"], "name": row["name"], "deleted": True}
 
     # ------------------------------------------------------------------
@@ -1550,15 +1632,21 @@ class RigpodService:
     # ------------------------------------------------------------------
 
     async def reconcile_once(self, *, is_startup: bool = False) -> None:
-        """Reconcile SQLite state with Docker Engine, enforce timed auto-stop, and drain GPU queue."""
+        """Serialized reconciliation of pods, auto-stop, and GPU queue (workers handled by ServerlessManager)."""
+        async with self._reconcile_lock:
+            await self._reconcile_once_locked(is_startup=is_startup)
+
+    async def _reconcile_once_locked(self, *, is_startup: bool = False) -> None:
         try:
             managed = await asyncio.to_thread(self.runtime.list_managed_containers)
         except Exception as exc:
             logger.warning("Reconciler could not list Docker containers: %s", exc)
             return
 
-        by_cid = {c.container_id: c for c in managed}
-        by_pod_id = {c.pod_id: c for c in managed if c.pod_id}
+        # Filter strictly to pod containers (worker containers have pod_id=None)
+        pod_containers = [c for c in managed if c.pod_id]
+        by_cid = {c.container_id: c for c in pod_containers}
+        by_pod_id = {c.pod_id: c for c in pod_containers if c.pod_id}
 
         now = datetime.now(UTC)
         pods_to_auto_stop: list[str] = []
@@ -1702,7 +1790,10 @@ class RigpodService:
         if self._loop is None or self._loop.is_closed():
             return
         if ev.action in ("die", "stop", "destroy", "oom", "start"):
-            asyncio.run_coroutine_threadsafe(self.reconcile_once(is_startup=False), self._loop)
+            if ev.worker_id:
+                asyncio.run_coroutine_threadsafe(self.serverless.autoscale_once(), self._loop)
+            else:
+                asyncio.run_coroutine_threadsafe(self.reconcile_once(is_startup=False), self._loop)
 
     # ------------------------------------------------------------------
     # Serialization helpers

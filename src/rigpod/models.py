@@ -12,6 +12,20 @@ POD_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 SECRET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 PORT_SPEC_RE = re.compile(r"^(\d{1,5})(?:/(http|https|tcp|udp))?$")
 FORBIDDEN_ENV_KEYS = frozenset({"NVIDIA_VISIBLE_DEVICES"})
+RESERVED_WORKER_ENV_KEYS = frozenset(
+    {
+        "NVIDIA_VISIBLE_DEVICES",
+        "RUNPOD_POD_ID",
+        "RUNPOD_ENDPOINT_ID",
+        "RUNPOD_AI_API_KEY",
+        "RUNPOD_WEBHOOK_GET_JOB",
+        "RUNPOD_WEBHOOK_POST_OUTPUT",
+        "RUNPOD_WEBHOOK_POST_STREAM",
+        "RUNPOD_WEBHOOK_PING",
+        "RUNPOD_PING_INTERVAL",
+        "RUNPOD_REALTIME_PORT",
+    }
+)
 FORBIDDEN_MOUNT_PATHS = frozenset(
     {"/", "/etc", "/proc", "/sys", "/dev", "/tmp", "/run", "/var", "/var/run", "/root", "/workspace"}
 )
@@ -35,6 +49,28 @@ def _validate_env_dict(v: dict[str, str]) -> dict[str, str]:
                 f"Environment variable {k!r} is managed by rigpod and cannot be set by callers"
             )
     return v
+
+
+def _validate_worker_env_dict(v: dict[str, str]) -> dict[str, str]:
+    _validate_env_dict(v)
+    for k in v:
+        if k.upper() in RESERVED_WORKER_ENV_KEYS:
+            raise ValueError(
+                f"Environment variable {k!r} is reserved for rigpod serverless worker control and cannot be set"
+            )
+    return v
+
+
+def _validate_http_path(v: str) -> str:
+    cleaned = v.strip()
+    if (
+        not cleaned.startswith("/")
+        or cleaned.startswith("//")
+        or "://" in cleaned
+        or any(ch.isspace() or ch == "\x00" for ch in cleaned)
+    ):
+        raise ValueError(f"HTTP path {v!r} must be a clean relative path starting with '/'")
+    return cleaned
 
 
 def _validate_ports_list(v: list[str]) -> list[str]:
@@ -150,6 +186,8 @@ class GpuInfo(BaseModel):
     temperatureC: int | None = None
     allocatedPodId: str | None = None
     allocatedPodIds: list[str] = Field(default_factory=list)
+    allocatedWorkerIds: list[str] = Field(default_factory=list)
+    reclaimable: bool = False
     sharingMode: str = "free"  # "free", "exclusive", "shared"
     externalProcesses: list[ExternalGpuProcess] = Field(default_factory=list)
     cdiAvailable: bool = False
@@ -169,6 +207,7 @@ class CapacityResponse(BaseModel):
     memoryAvailableMb: int
     gpus: list[GpuInfo]
     freeGpuCount: int
+    reclaimableGpuCount: int = 0
     totalGpuCount: int
     dockerAvailable: bool
     dockerVersion: str | None = None
@@ -178,6 +217,8 @@ class CapacityResponse(BaseModel):
     activePodCount: int
     queuedPodCount: int = 0
     totalPodCount: int
+    endpointCount: int = 0
+    activeWorkerCount: int = 0
 
 
 class CreatePodRequest(BaseModel):
@@ -656,3 +697,307 @@ def canonical_request_fingerprint(req: CreatePodRequest) -> dict[str, Any]:
     data = req.model_dump()
     data.pop("requestKey", None)
     return data
+
+
+# ------------------------------------------------------------------
+# Step 4: Local Serverless (Endpoints, Workers, Jobs, Attempts, Streams)
+# ------------------------------------------------------------------
+
+
+class WorkerMode(StrEnum):
+    HTTP = "http"
+    SDK = "sdk"
+
+
+class EndpointStatus(StrEnum):
+    ACTIVE = "ACTIVE"
+    UNHEALTHY = "UNHEALTHY"
+    DELETING = "DELETING"
+
+
+class WorkerStatus(StrEnum):
+    PROVISIONING = "PROVISIONING"
+    INITIALIZING = "INITIALIZING"
+    IDLE = "IDLE"
+    RUNNING = "RUNNING"
+    DRAINING = "DRAINING"
+    STOPPED = "STOPPED"
+    ERROR = "ERROR"
+    UNCERTAIN = "UNCERTAIN"
+
+
+class JobStatus(StrEnum):
+    IN_QUEUE = "IN_QUEUE"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    CANCELLED = "CANCELLED"
+    TIMED_OUT = "TIMED_OUT"
+
+
+class AttemptStatus(StrEnum):
+    LEASED = "LEASED"
+    STOPPING = "STOPPING"
+    DONE = "DONE"
+    ABANDONED = "ABANDONED"
+
+
+class CreateEndpointRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=64)
+    description: str | None = Field(default=None, max_length=512)
+    image: str | None = Field(default=None, min_length=1, max_length=512)
+    templateId: str | None = Field(default=None, min_length=1, max_length=128)
+    workerMode: WorkerMode = WorkerMode.SDK
+    gpuCount: int | None = Field(default=None, ge=0, le=64)
+    gpuShared: bool | None = None
+    command: list[str] | None = None
+    workdir: str | None = Field(default=None, min_length=1, max_length=512)
+    env: dict[str, str] | None = None
+    secretNames: list[str] | None = None
+    volumes: list[VolumeMountSpec] | None = None
+    registryId: str | None = Field(default=None, min_length=1, max_length=128)
+    shmSizeMb: int | None = Field(default=None, ge=64)
+    memoryLimitMb: int | None = Field(default=None, ge=128)
+    cpuCount: float | None = Field(default=None, gt=0)
+    noNewPrivileges: bool = True
+    # HTTP mode settings
+    httpPort: int = Field(default=8000, ge=1, le=65535)
+    httpHealthPath: str = Field(default="/health", min_length=1, max_length=256)
+    httpInvokePath: str = Field(default="/invoke", min_length=1, max_length=256)
+    httpEnvelope: str = Field(default="raw", pattern="^(raw|job)$")
+    # Scaling & timeouts
+    minWorkers: int = Field(default=0, ge=0, le=16)
+    maxWorkers: int = Field(default=1, ge=1, le=16)
+    idleTimeoutSeconds: int = Field(default=120, ge=1, le=86400)
+    startupTimeoutSeconds: int = Field(default=600, ge=10, le=3600)
+    executionTimeoutSeconds: int = Field(default=600, ge=5, le=86400)
+    queueTtlSeconds: int = Field(default=3600, ge=10, le=86400 * 7)
+    resultTtlSeconds: int = Field(default=3600, ge=10, le=86400 * 7)
+    maxRetries: int = Field(default=0, ge=0, le=5)
+    pingIntervalMs: int = Field(default=10000, ge=1000, le=60000)
+
+    @model_validator(mode="after")
+    def _validate_endpoint(self) -> CreateEndpointRequest:
+        if not self.image and not self.templateId:
+            raise ValueError("Either `image` or `templateId` must be provided")
+        if self.minWorkers > self.maxWorkers:
+            raise ValueError("minWorkers cannot exceed maxWorkers")
+        return self
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str) -> str:
+        if not POD_NAME_RE.match(v):
+            raise ValueError("Endpoint name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+        return v
+
+    @field_validator("env")
+    @classmethod
+    def _validate_env(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        return _validate_worker_env_dict(v) if v is not None else None
+
+    @field_validator("secretNames")
+    @classmethod
+    def _validate_secret_names(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        for s in v:
+            if s.upper() in RESERVED_WORKER_ENV_KEYS:
+                raise ValueError(f"Secret name {s!r} conflicts with a reserved worker env variable")
+        return v
+
+    @field_validator("workdir")
+    @classmethod
+    def _validate_workdir(cls, v: str | None) -> str | None:
+        if v is not None and (not v.startswith("/") or "\x00" in v):
+            raise ValueError("workdir must be an absolute path")
+        return v
+
+    @field_validator("httpHealthPath", "httpInvokePath")
+    @classmethod
+    def _validate_paths(cls, v: str) -> str:
+        return _validate_http_path(v)
+
+
+class UpdateEndpointRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=64)
+    description: str | None = Field(default=None, max_length=512)
+    image: str | None = Field(default=None, min_length=1, max_length=512)
+    workerMode: WorkerMode | None = None
+    gpuCount: int | None = Field(default=None, ge=0, le=64)
+    gpuShared: bool | None = None
+    command: list[str] | None = None
+    workdir: str | None = None
+    env: dict[str, str] | None = None
+    secretNames: list[str] | None = None
+    volumes: list[VolumeMountSpec] | None = None
+    registryId: str | None = None
+    shmSizeMb: int | None = Field(default=None, ge=64)
+    memoryLimitMb: int | None = Field(default=None, ge=128)
+    cpuCount: float | None = Field(default=None, gt=0)
+    noNewPrivileges: bool | None = None
+    httpPort: int | None = Field(default=None, ge=1, le=65535)
+    httpHealthPath: str | None = None
+    httpInvokePath: str | None = None
+    httpEnvelope: str | None = Field(default=None, pattern="^(raw|job)$")
+    minWorkers: int | None = Field(default=None, ge=0, le=16)
+    maxWorkers: int | None = Field(default=None, ge=1, le=16)
+    idleTimeoutSeconds: int | None = Field(default=None, ge=1, le=86400)
+    startupTimeoutSeconds: int | None = Field(default=None, ge=10, le=3600)
+    executionTimeoutSeconds: int | None = Field(default=None, ge=5, le=86400)
+    queueTtlSeconds: int | None = Field(default=None, ge=10, le=86400 * 7)
+    resultTtlSeconds: int | None = Field(default=None, ge=10, le=86400 * 7)
+    maxRetries: int | None = Field(default=None, ge=0, le=5)
+    pingIntervalMs: int | None = Field(default=None, ge=1000, le=60000)
+    resetHealth: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, v: str | None) -> str | None:
+        if v is not None and not POD_NAME_RE.match(v):
+            raise ValueError("Endpoint name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+        return v
+
+    @field_validator("env")
+    @classmethod
+    def _validate_env(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        return _validate_worker_env_dict(v) if v is not None else None
+
+    @field_validator("secretNames")
+    @classmethod
+    def _validate_secret_names(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        for s in v:
+            if s.upper() in RESERVED_WORKER_ENV_KEYS:
+                raise ValueError(f"Secret name {s!r} conflicts with a reserved worker env variable")
+        return v
+
+    @field_validator("httpHealthPath", "httpInvokePath")
+    @classmethod
+    def _validate_paths(cls, v: str | None) -> str | None:
+        return _validate_http_path(v) if v is not None else None
+
+
+class EndpointWorkerSummary(BaseModel):
+    workerId: str
+    status: WorkerStatus
+    configVersion: int
+    containerId: str | None = None
+    assignedGpuIds: list[str] = Field(default_factory=list)
+    activeLeases: int = 0
+    jobsCompleted: int = 0
+    jobsFailed: int = 0
+    idleSince: str | None = None
+    lastHeartbeatAt: str | None = None
+    error: str | None = None
+    createdAt: str
+
+
+class EndpointHealthSummary(BaseModel):
+    workersInitializing: int = 0
+    workersIdle: int = 0
+    workersRunning: int = 0
+    workersDraining: int = 0
+    jobsInQueue: int = 0
+    jobsInProgress: int = 0
+    jobsCompleted: int = 0
+    jobsFailed: int = 0
+
+
+class EndpointResponse(BaseModel):
+    endpointId: str
+    name: str
+    description: str | None = None
+    status: EndpointStatus
+    configVersion: int
+    image: str
+    workerMode: WorkerMode
+    gpuCount: int
+    gpuShared: bool = False
+    command: list[str] | None = None
+    workdir: str | None = None
+    env: dict[str, str] = Field(default_factory=dict)  # Redacted
+    secretNames: list[str] = Field(default_factory=list)
+    volumes: list[VolumeMountSpec] = Field(default_factory=list)
+    registryId: str | None = None
+    shmSizeMb: int
+    memoryLimitMb: int | None = None
+    cpuCount: float | None = None
+    noNewPrivileges: bool = True
+    httpPort: int = 8000
+    httpHealthPath: str = "/health"
+    httpInvokePath: str = "/invoke"
+    httpEnvelope: str = "raw"
+    minWorkers: int = 0
+    maxWorkers: int = 1
+    idleTimeoutSeconds: int = 120
+    startupTimeoutSeconds: int = 600
+    executionTimeoutSeconds: int = 600
+    queueTtlSeconds: int = 3600
+    resultTtlSeconds: int = 3600
+    maxRetries: int = 0
+    pingIntervalMs: int = 10000
+    consecutiveFailures: int = 0
+    lastError: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    health: EndpointHealthSummary = Field(default_factory=EndpointHealthSummary)
+    workers: list[EndpointWorkerSummary] = Field(default_factory=list)
+    createdAt: str
+    updatedAt: str
+
+
+class RunJobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input: Any = Field(default_factory=dict)
+    waitSeconds: int | None = Field(default=None, ge=0, le=45)
+    executionTimeoutSeconds: int | None = Field(default=None, ge=5, le=86400)
+    requestKey: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class JobStreamChunk(BaseModel):
+    seq: int
+    output: Any
+    createdAt: str
+
+
+class JobResponse(BaseModel):
+    jobId: str
+    endpointId: str
+    status: JobStatus
+    workerId: str | None = None
+    input: Any = None
+    output: Any = None
+    outputTruncated: bool = False
+    progress: Any = None
+    error: str | None = None
+    attempts: int = 0
+    maxRetries: int = 0
+    streamChunks: list[JobStreamChunk] | None = None
+    nextSinceSeq: int | None = None
+    streamTruncated: bool = False
+    requestKey: str | None = None
+    createdAt: str
+    startedAt: str | None = None
+    finishedAt: str | None = None
+    updatedAt: str
+
+
+class CancelJobResponse(BaseModel):
+    jobId: str
+    endpointId: str
+    status: JobStatus
+    cancelled: bool
+    note: str | None = None
+
+
+class PurgeQueueResponse(BaseModel):
+    endpointId: str
+    purgedJobCount: int
+    purgedJobIds: list[str] = Field(default_factory=list)
+

@@ -52,6 +52,30 @@ class ContainerSpec:
 
 
 @dataclass
+class WorkerContainerSpec:
+    """Dedicated container spec for serverless workers (preserves image WORKDIR/CMD/ENTRYPOINT)."""
+
+    worker_id: str
+    endpoint_id: str
+    container_name: str
+    image: str
+    gpu_uuids: list[str]
+    use_cdi: bool
+    network_name: str
+    shm_size_mb: int
+    memory_limit_mb: int | None
+    cpu_count: float | None
+    pids_limit: int
+    log_max_size: str
+    log_max_file: str
+    no_new_privileges: bool = True
+    command: list[str] | None = None
+    workdir: str | None = None
+    env: dict[str, str] = field(default_factory=dict)
+    shared_volumes: list[VolumeBind] = field(default_factory=list)
+
+
+@dataclass
 class ContainerState:
     container_id: str
     container_name: str
@@ -64,6 +88,9 @@ class ContainerState:
     oom_killed: bool = False
     error: str | None = None
     ports: list[PortMapping] = field(default_factory=list)
+    worker_id: str | None = None
+    endpoint_id: str | None = None
+    container_ip: str | None = None
 
 
 @dataclass
@@ -111,6 +138,8 @@ class ContainerEvent:
     container_id: str
     pod_id: str | None
     exit_code: int | None = None
+    worker_id: str | None = None
+    endpoint_id: str | None = None
 
 
 class ContainerRuntime(Protocol):
@@ -126,6 +155,28 @@ class ContainerRuntime(Protocol):
     ) -> None: ...
 
     def create_and_start_container(self, spec: ContainerSpec) -> ContainerState: ...
+
+    def ensure_serverless_network(
+        self,
+        *,
+        network_name: str,
+        bridge_name: str,
+        subnet: str,
+        gateway: str,
+    ) -> str: ...
+
+    def create_and_start_worker_container(
+        self, spec: WorkerContainerSpec
+    ) -> ContainerState: ...
+
+    def check_bridge_reachability(
+        self,
+        *,
+        network_name: str,
+        gateway_ip: str,
+        port: int,
+        preferred_image: str | None = None,
+    ) -> tuple[bool, str]: ...
 
     def start_container(self, container_id: str) -> ContainerState: ...
 
