@@ -12,14 +12,9 @@ Turn your own Linux GPU machine into a local cloud-style GPU pod host for AI age
 
 ## Architecture
 
-```
-agent on another machine --stdio over SSH--> rigpod mcp --+
-agent on the GPU machine --stdio-----------> rigpod mcp --+--> Unix socket (0600) --> rigpod serve
-person ------------------------------------> rigpod CLI --+                            |- SQLite WAL + reconciler
-                                                                                       |- FIFO queue + auto-stop
-                                                                                       |- NVML + CDI detection
-                                                                                       '- Docker Engine API
-```
+![rigpod Architecture](docs/architecture.png)
+
+*Editable Excalidraw source: [`docs/architecture.excalidraw`](docs/architecture.excalidraw).*
 
 ## Requirements
 
