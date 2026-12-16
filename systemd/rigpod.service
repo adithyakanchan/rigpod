@@ -1,0 +1,12 @@
+[Unit]
+Description=rigpod local GPU pod service
+After=network-online.target docker.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/rigpod serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
