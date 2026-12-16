@@ -5,6 +5,9 @@ Read and print only: never runs sudo, changes Tailscale settings, or edits SSH o
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import ipaddress
 import json
 import os
@@ -18,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ALIAS = "gpu"
+HOST_KEY_DIR = Path("/etc/ssh")
 
 # Every printed value ends up in an SSH config file or a shell command on the user's laptop, so
 # these reject whitespace, quotes, `%` (an ssh_config token) and leading hyphens (an ssh option).
@@ -46,6 +50,7 @@ class RemoteTarget:
     ipv4: str | None = None
     key_expiry: datetime | None = None
     tailscale_ssh: bool = False
+    host_keys: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
 
@@ -128,6 +133,20 @@ def _pick_addresses(status: dict[str, Any], self_node: dict[str, Any]) -> tuple[
     )
 
 
+def _host_key_fingerprints() -> list[str]:
+    """SHA256 fingerprints of this server's SSH host keys, formatted as `ssh` shows them."""
+    fingerprints = []
+    for path in sorted(HOST_KEY_DIR.glob("ssh_host_*_key.pub")):
+        try:
+            kind, blob = path.read_text(encoding="ascii").split()[:2]
+            digest = hashlib.sha256(base64.b64decode(blob, validate=True)).digest()
+        except (OSError, ValueError, binascii.Error):
+            continue
+        name = kind.removeprefix("ssh-").split("-")[0].upper()
+        fingerprints.append(f"{name} SHA256:{base64.b64encode(digest).decode().rstrip('=')}")
+    return fingerprints
+
+
 def inspect_remote_target(alias: str | None, configured_alias: str | None) -> RemoteTarget:
     """Work out how a laptop reaches this host, or raise RemoteSetupError."""
     chosen = _validated(
@@ -157,6 +176,7 @@ def inspect_remote_target(alias: str | None, configured_alias: str | None) -> Re
         ipv4=ipv4,
         key_expiry=_parse_key_expiry(self_node.get("KeyExpiry")),
         tailscale_ssh=rc == 0 and ssh_pref.strip() == "true",
+        host_keys=_host_key_fingerprints(),
     )
     target.notes = _notes(target, configured_alias)
     return target
@@ -195,6 +215,15 @@ def render_instructions(target: RemoteTarget) -> str:
     fallback = ""
     if target.ipv4 and target.ipv4 != target.hostname:
         fallback = f"\n   If that name does not resolve on your laptop, use {target.ipv4} instead.\n"
+    if target.host_keys:
+        check = "Continue only if the key fingerprint it shows is one of these:\n\n" + "\n".join(
+            f"     {key}" for key in target.host_keys
+        )
+    else:
+        check = (
+            "Continue only if the key fingerprint it shows matches one printed on this server by:\n\n"
+            "     for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \"$key\"; done"
+        )
     text = f"""\
 This server is on Tailscale as {target.hostname}
 
@@ -213,9 +242,11 @@ Host {target.alias}
     ServerAliveInterval 30
     ServerAliveCountMax 3
 {fallback}
-3. Connect once, accept the host key, then type exit:
+3. Connect once, then type exit:
 
 ssh {target.alias}
+
+   {check}
 
 4. Check that an agent can connect. This must work without asking you anything:
 

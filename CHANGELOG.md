@@ -2,6 +2,38 @@
 
 All notable changes to `rigpod` will be documented in this file.
 
+## [0.4.0] - Unreleased
+
+Security hardening for the first public release.
+
+### Before you upgrade
+- **You can't go back to an older version with the same data directory.** Environment values are encrypted when 0.4.0 first starts, and older versions can't read them. To keep that option, stop rigpod and copy `data_root` first.
+- **Delete old database backups.** Files named `rigpod.db.bak-v*` in `data_root` still contain unencrypted values.
+- **Leftover worker containers from version 0.2.0 or older** that rigpod has no record of are no longer removed, because they don't say which instance owns them. Remove them with `docker rm -f`.
+
+### Changed
+- **Secrets**: `secretNames` on a pod or endpoint now replaces the template's list instead of adding to it, and `[]` means none. Using a different `image` without saying which secrets it may have is refused. The CLI gained `--no-secrets`, and `endpoints update` gained `--secret`.
+- **Jupyter**: URLs in pod responses no longer contain the token. Use the new `rigpod jupyter <pod>` command. The token changes at every start.
+- **SSH into pods**: if the server has several different public keys, you must choose one with `sshPublicKey` or `default_ssh_public_key`. rigpod used to take the first.
+- **Proxy settings** in `~/.docker/config.json` are no longer copied into containers. Set `inject_docker_proxy = true` to restore this.
+- **Helper image**: workspace and volume cleanup uses only the configured image, pinned by digest by default. It no longer falls back to whatever image is available, so offline machines need it loaded in advance.
+- **Volume modes** other than `ro` and `rw` are rejected. Previously, a typo such as `readonly` gave a writable mount.
+- **Socket path**: rigpod refuses to start if `socket_path` is an ordinary file or link, or is in a directory shared with other files. It used to delete the file and change the directory's permissions.
+- MCP tools that run commands, recreate pods, or overwrite secrets are now marked destructive, so clients may ask for approval more often.
+
+### Fixed
+- **Starting rigpod removed serverless workers belonging to other rigpod instances** on the same Docker daemon. Startup, stop, delete, and recreate now only touch containers this instance owns.
+- Rejected requests could repeat passwords, secrets, and environment values in API, CLI, and MCP error messages.
+- Environment values and Jupyter tokens were stored unencrypted. Existing ones are encrypted on first start.
+- The Jupyter token was visible in the container's process list.
+- An existing Docker network without container isolation could be used for serverless workers.
+- Worker callbacks were accepted before the worker's IP address was known, and a worker's token stayed valid after it stopped.
+
+### Added
+- `rigpod remote-setup` prints the server's SSH key fingerprints to compare on first connection.
+- `SECURITY.md`, and a security model in the README that covers the worker callback listener and its limits.
+- Release archives are built from an allowlist and checked in CI. Workflows use pinned actions, locked dependencies, and only the permissions each job needs.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

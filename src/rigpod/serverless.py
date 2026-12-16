@@ -46,6 +46,7 @@ from rigpod.models import (
     redact_env,
 )
 from rigpod.runtime.base import ContainerRuntime, VolumeBind, WorkerContainerSpec
+from rigpod.validation import InputError
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,25 @@ def _sanitize_text(val: str | None, max_len: int = 1024) -> str | None:
         return None
     cleaned = "".join(ch if (ch >= " " or ch in "\n\t") else " " for ch in str(val))
     return cleaned[:max_len]
+
+
+def resolve_secret_names(
+    *, requested: list[str] | None, inherited: list[str], image_changed: bool
+) -> list[str]:
+    """Pick the secrets a workload receives: an explicit list, even an empty one, always wins.
+
+    A different image may come from a different publisher, so it never receives inherited secrets
+    unless the caller names them.
+    """
+    if requested is not None:
+        return requested
+    if inherited and image_changed:
+        raise ConflictError(
+            f"The new image would receive the secrets {inherited}. Pass `secretNames` with the ones "
+            "it may have, or an empty list for none.",
+            details={"requiresSecretNames": True, "inheritedSecretNames": inherited},
+        )
+    return inherited
 
 
 class ServerlessManager:
@@ -107,6 +127,7 @@ class ServerlessManager:
         self._autoscale_lock = asyncio.Lock()
         self._worker_tasks: dict[str, asyncio.Task[None]] = {}
         self._stopping_workers: set[str] = set()
+        self._foreign_containers: set[str] = set()  # already reported; retried every few seconds
         self._autoscale_task: asyncio.Task[None] | None = None
         self._shutdown_event = asyncio.Event()
 
@@ -178,17 +199,19 @@ class ServerlessManager:
             ev.set()
 
     async def recycle_all_workers_on_startup(self) -> None:
-        """Deterministic recycle-on-restart: cleanly stop/remove orphaned worker containers before admitting work."""
+        """Deterministic recycle-on-restart: remove this instance's worker containers before admitting work."""
         try:
             managed = await asyncio.to_thread(self.runtime.list_managed_containers)
         except Exception as exc:
             logger.warning("Serverless startup cleanup could not list Docker containers: %s", exc)
             return
 
-        worker_containers = {c.worker_id: c for c in managed if c.worker_id}
-
-        # 1. Stop & remove any containers labeled with rigpod.worker_id
-        for wid, cstate in worker_containers.items():
+        # 1. Remove this instance's workers. The list covers the whole Docker daemon, so skip
+        #    containers of other instances and any whose owner is unknown.
+        for cstate in managed:
+            wid = cstate.worker_id
+            if not wid or cstate.instance_id != self.config.instance_id:
+                continue
             try:
                 await asyncio.to_thread(self.runtime.remove_container, cstate.container_id, True)
             except Exception as exc:
@@ -198,16 +221,7 @@ class ServerlessManager:
         for wrow in self.db.list_workers(live_only=True):
             wid = wrow["id"]
             cid = wrow["container_id"]
-            still_present = False
-            if cid:
-                try:
-                    insp = await asyncio.to_thread(self.runtime.inspect_container, cid)
-                    if insp is not None:
-                        await asyncio.to_thread(self.runtime.remove_container, cid, True)
-                        insp2 = await asyncio.to_thread(self.runtime.inspect_container, cid)
-                        still_present = insp2 is not None and insp2.running
-                except Exception:
-                    still_present = True
+            still_present = bool(cid) and not await self._remove_worker_container(wid, cid)
 
             self.db.abandon_worker_attempts_and_requeue_or_fail(
                 wid, error_reason="Worker recycled on service restart"
@@ -217,6 +231,7 @@ class ServerlessManager:
                 self.db.update_worker(
                     wid,
                     status=WorkerStatus.STOPPED.value,
+                    token_hash="",
                     stopped_at=utc_now_iso(),
                     error=wrow["error"] or "Recycled on service restart",
                 )
@@ -244,7 +259,7 @@ class ServerlessManager:
         self._callback_gateway_ip = gw
         return gw, recreated
 
-    async def ensure_sdk_callback_ready(self, preferred_image: str | None = None) -> tuple[str, int]:
+    async def ensure_sdk_callback_ready(self) -> tuple[str, int]:
         """Ensure the managed bridge network and callback ASGI server are running & reachable."""
         gw, recreated = await self.ensure_bridge_network()
         port = self.config.serverless_callback_port
@@ -278,7 +293,6 @@ class ServerlessManager:
                 network_name=self.config.serverless_network_name,
                 gateway_ip=gw,
                 port=port,
-                preferred_image=preferred_image,
             )
             if not ok:
                 raise RigpodError(
@@ -356,20 +370,24 @@ class ServerlessManager:
 
         merged_env: dict[str, str] = {}
         if tmpl and tmpl["env_json"]:
-            merged_env.update(json.loads(tmpl["env_json"]))
+            merged_env.update(self.secret_box.unseal_env(tmpl["env_json"]))
         if req.env:
             merged_env.update(req.env)
         # Re-validate merged env against reserved worker keys
         from rigpod.models import _validate_worker_env_dict
 
-        _validate_worker_env_dict(merged_env)
+        try:
+            _validate_worker_env_dict(merged_env)
+        except InputError as exc:
+            raise ValidationError(str(exc)) from None
 
-        merged_secrets: list[str] = []
-        if tmpl and tmpl["secret_names_json"]:
-            merged_secrets.extend(json.loads(tmpl["secret_names_json"]))
-        if req.secretNames:
-            merged_secrets.extend(req.secretNames)
-        secret_names = self._validate_secrets(merged_secrets)
+        secret_names = self._validate_secrets(
+            resolve_secret_names(
+                requested=req.secretNames,
+                inherited=json.loads(tmpl["secret_names_json"] or "[]") if tmpl else [],
+                image_changed=bool(tmpl) and image != tmpl["image"],
+            )
+        )
 
         registry_id = self._validate_registry_match(
             req.registryId or (tmpl["registry_id"] if tmpl else None), image
@@ -414,7 +432,7 @@ class ServerlessManager:
             gpu_shared=1 if gpu_shared else 0,
             command_json=json.dumps(command) if command is not None else None,
             workdir=workdir,
-            env_json=json.dumps(merged_env),
+            env_json=self.secret_box.seal_env(merged_env),
             secret_names_json=json.dumps(secret_names),
             volumes_json=json.dumps(volumes_resolved),
             registry_id=registry_id,
@@ -455,6 +473,12 @@ class ServerlessManager:
         if row["status"] == EndpointStatus.DELETING.value:
             raise ConflictError(f"Endpoint {eid!r} is being deleted")
 
+        resolve_secret_names(
+            requested=req.secretNames,
+            inherited=json.loads(row["secret_names_json"] or "[]"),
+            image_changed=req.image is not None and req.image != row["image"],
+        )
+
         updates: dict[str, Any] = {}
         bump_version = False
 
@@ -481,7 +505,7 @@ class ServerlessManager:
             updates["workdir"] = req.workdir
             bump_version = True
         if req.env is not None:
-            updates["env_json"] = json.dumps(req.env)
+            updates["env_json"] = self.secret_box.seal_env(req.env)
             bump_version = True
         if req.secretNames is not None:
             updates["secret_names_json"] = json.dumps(self._validate_secrets(req.secretNames))
@@ -613,12 +637,15 @@ class ServerlessManager:
         job_id = f"job-{uuid.uuid4().hex[:12]}"
         exec_timeout = req.executionTimeoutSeconds or int(ep["execution_timeout_seconds"])
         fingerprint = (
-            hashlib.sha256(
-                json.dumps(
-                    {"input": req.input, "executionTimeoutSeconds": exec_timeout},
-                    sort_keys=True,
-                ).encode("utf-8")
-            ).hexdigest()
+            self.secret_box.fingerprint(
+                # The inner hash keeps fingerprints from older versions comparable.
+                hashlib.sha256(
+                    json.dumps(
+                        {"input": req.input, "executionTimeoutSeconds": exec_timeout},
+                        sort_keys=True,
+                    ).encode("utf-8")
+                ).hexdigest()
+            )
             if req.requestKey is not None
             else None
         )
@@ -1075,7 +1102,7 @@ class ServerlessManager:
         # 2. Ensure bridge network & SDK callback server (if SDK mode) BEFORE reserving GPU!
         try:
             if ep["worker_mode"] == WorkerMode.SDK.value:
-                gw_ip, cb_port = await self.ensure_sdk_callback_ready(preferred_image=image)
+                gw_ip, cb_port = await self.ensure_sdk_callback_ready()
             else:
                 gw_ip, _recreated = await self.ensure_bridge_network()
                 cb_port = self.config.serverless_callback_port
@@ -1162,6 +1189,8 @@ class ServerlessManager:
             )
             self._heartbeats[wid] = time.monotonic()
 
+            if ep["worker_mode"] == WorkerMode.SDK.value and not state.container_ip:
+                raise RigpodError("SDK worker container received no bridge IP")
             if ep["worker_mode"] == WorkerMode.HTTP.value:
                 await self._run_http_worker_loop(ep, wid, state.container_ip)
         except Exception as exc:
@@ -1188,7 +1217,7 @@ class ServerlessManager:
         for sec_name in json.loads(ep["secret_names_json"] or "[]"):
             sec_row = self.db.get_secret(sec_name)
             env[sec_name] = self.secret_box.decrypt(sec_row["encrypted_value"])
-        env.update(json.loads(ep["env_json"] or "{}"))
+        env.update(self.secret_box.unseal_env(ep["env_json"]))
 
         # Ensure bridge gateway bypasses any proxy configuration
         no_proxy_items = [p.strip() for p in env.get("NO_PROXY", "").split(",") if p.strip()]
@@ -1458,10 +1487,15 @@ class ServerlessManager:
             return None, 401, "Unknown worker"
         if wrow["endpoint_id"] != endpoint_id:
             return None, 403, "Worker does not belong to endpoint"
+        if wrow["status"] == WorkerStatus.STOPPED.value:
+            return None, 401, "Worker token revoked"
         provided_hash = _hash_token(auth_header.strip())
         if not hmac.compare_digest(provided_hash, wrow["token_hash"]):
             return None, 401, "Invalid worker token"
-        if enforce_peer_ip and wrow.get("container_ip") and peer_ip:
+        if enforce_peer_ip:
+            if not wrow["container_ip"]:
+                # The worker can call back before its launch has been recorded.
+                return None, 429, "Worker address not registered yet"
             if peer_ip != wrow["container_ip"]:
                 return None, 403, "Peer IP mismatch"
         return wrow, 200, "ok"
@@ -1547,6 +1581,36 @@ class ServerlessManager:
                 last_error=sanitized,
             )
 
+    async def _remove_worker_container(self, worker_id: str, container_id: str) -> bool:
+        """Remove a worker's container; True once it can no longer be using a GPU.
+
+        A container owned by another rigpod instance is left alone, and its GPU stays reserved
+        here for as long as it runs.
+        """
+        try:
+            state = await asyncio.to_thread(self.runtime.inspect_container, container_id)
+            if state is None:
+                return True
+            if not state.is_owned_by(self.config.instance_id, worker_id):
+                if container_id not in self._foreign_containers:
+                    self._foreign_containers.add(container_id)
+                    logger.warning(
+                        "Container %s of worker %s belongs to another rigpod instance; not removing it",
+                        container_id,
+                        worker_id,
+                    )
+                return not state.running
+            if state.running:
+                await asyncio.to_thread(self.runtime.stop_container, container_id, 5)
+            await asyncio.to_thread(self.runtime.remove_container, container_id, True)
+            state = await asyncio.to_thread(self.runtime.inspect_container, container_id)
+            return state is None or not state.running
+        except Exception as exc:
+            logger.warning(
+                "Failed confirming exit of worker %s (%s): %s", worker_id, container_id, exc
+            )
+            return False
+
     async def _stop_and_remove_worker(self, worker_id: str, *, reason: str) -> bool:
         """Stop & remove worker container; release GPU ONLY after Docker confirms exit/absence."""
         if worker_id in self._stopping_workers:
@@ -1558,18 +1622,7 @@ class ServerlessManager:
                 return True
             self.db.update_worker(worker_id, status=WorkerStatus.DRAINING.value)
             cid = w["container_id"]
-            confirmed_gone = False
-            if cid:
-                try:
-                    await asyncio.to_thread(self.runtime.stop_container, cid, 5)
-                    await asyncio.to_thread(self.runtime.remove_container, cid, True)
-                    insp = await asyncio.to_thread(self.runtime.inspect_container, cid)
-                    confirmed_gone = insp is None or not insp.running
-                except Exception as exc:
-                    logger.warning("Failed confirming exit of worker %s (%s): %s", worker_id, cid, exc)
-                    confirmed_gone = False
-            else:
-                confirmed_gone = True
+            confirmed_gone = not cid or await self._remove_worker_container(worker_id, cid)
 
             self.db.abandon_worker_attempts_and_requeue_or_fail(
                 worker_id, error_reason=reason
@@ -1591,6 +1644,7 @@ class ServerlessManager:
             self.db.update_worker(
                 worker_id,
                 status=WorkerStatus.STOPPED.value,
+                token_hash="",
                 stopped_at=utc_now_iso(),
                 error=reason if w["status"] == WorkerStatus.ERROR.value else None,
             )
@@ -1661,7 +1715,7 @@ class ServerlessManager:
         health.jobsCompleted = counts.get(JobStatus.COMPLETED.value, 0)
         health.jobsFailed = counts.get(JobStatus.FAILED.value, 0)
 
-        env_redacted = redact_env(json.loads(row["env_json"] or "{}"))
+        env_redacted = redact_env(self.secret_box.unseal_env_for_display(row["env_json"]))
         sec_names = json.loads(row["secret_names_json"] or "[]")
         for sn in sec_names:
             env_redacted.setdefault(sn, "***REDACTED***")

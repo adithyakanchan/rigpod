@@ -35,6 +35,7 @@ from rigpod.models import (
     DeleteVolumeResponse,
     ExecPodRequest,
     ExecPodResponse,
+    JupyterUrlResponse,
     PodAccessInfo,
     PodLogsResponse,
     PodResponse,
@@ -64,7 +65,7 @@ from rigpod.runtime.base import (
     ContainerState,
     VolumeBind,
 )
-from rigpod.serverless import ServerlessManager
+from rigpod.serverless import ServerlessManager, resolve_secret_names
 
 logger = logging.getLogger(__name__)
 
@@ -124,8 +125,34 @@ class RigpodService:
         self._event_thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
 
+    def _protect_legacy_credentials(self) -> None:
+        """Encrypt credentials that versions before 0.4.0 stored as plaintext."""
+        box = self.secret_box
+
+        def seal_env(stored: str) -> str:
+            return stored if stored == "{}" else box.ensure_sealed(stored)
+
+        def drop_url_token(stored: str) -> str:
+            info = PodAccessInfo.model_validate_json(stored)
+            if not info.jupyterUrl or "?" not in info.jupyterUrl:
+                return stored
+            info.jupyterUrl = info.jupyterUrl.split("?", 1)[0]
+            return info.model_dump_json()
+
+        changed = 0
+        for table in ("pods", "templates", "endpoints"):
+            changed += self.db.rewrite_column(table, "env_json", seal_env)
+        changed += self.db.rewrite_column("pods", "jupyter_token", box.ensure_sealed)
+        changed += self.db.rewrite_column("pods", "access_info_json", drop_url_token)
+        for table in ("pods", "serverless_jobs"):
+            changed += self.db.rewrite_column(table, "request_fingerprint", box.ensure_fingerprint)
+        if changed:
+            self.db.truncate_wal()
+            logger.info("Encrypted %d credential fields stored by an older version", changed)
+
     async def start(self) -> None:
         """Start reconciler, serverless manager, and Docker event watcher."""
+        self._protect_legacy_credentials()
         self._loop = asyncio.get_running_loop()
         self._stop_event.clear()
         await self.serverless.start()
@@ -233,16 +260,25 @@ class RigpodService:
             return self.config.default_ssh_public_key.strip()
         # Look for owner's existing SSH public key on the host
         ssh_dir = Path.home() / ".ssh"
-        for fname in ("authorized_keys", "id_ed25519.pub", "id_rsa.pub"):
-            cand = ssh_dir / fname
-            if cand.is_file():
+        for names in (("authorized_keys",), ("id_ed25519.pub", "id_rsa.pub")):
+            keys: dict[str, str] = {}  # key material -> full line, so comments don't matter
+            for name in names:
                 try:
-                    for line in cand.read_text(encoding="utf-8", errors="ignore").splitlines():
-                        s = line.strip()
-                        if s and not s.startswith("#") and s.startswith(SSH_KEY_PREFIXES):
-                            return s
+                    text = (ssh_dir / name).read_text(encoding="utf-8", errors="ignore")
                 except OSError:
                     continue
+                for line in text.splitlines():
+                    s = line.strip()
+                    if s.startswith(SSH_KEY_PREFIXES):
+                        keys.setdefault(s.split()[1], s)
+            if len(keys) > 1:
+                # Guessing could give someone else's laptop root in this pod.
+                raise ValidationError(
+                    f"Found {len(keys)} SSH keys in ~/.ssh on the host. Pass `sshPublicKey`, or set "
+                    "`default_ssh_public_key` in config.toml, to choose which one may log in."
+                )
+            if keys:
+                return next(iter(keys.values()))
         raise ValidationError(
             "enableSsh=true requires an SSH public key (pass `sshPublicKey`, set `default_ssh_public_key` "
             "in config.toml, or ensure ~/.ssh/authorized_keys exists on the host)."
@@ -364,7 +400,9 @@ class RigpodService:
                     info.sshJumpCommand = f"ssh -J {ssh_target} -p {p22.hostPort} root@127.0.0.1"
 
         if enable_jupyter:
-            token = row["jupyter_token"] or ""
+            # A new token per start: the previous Jupyter process died with the container.
+            token = py_secrets.token_urlsafe(24)
+            self.db.update_pod(row["id"], jupyter_token=self.secret_box.seal(token))
             ok, note = await asyncio.to_thread(
                 self.runtime.start_jupyter_server,
                 state.container_id,
@@ -373,21 +411,47 @@ class RigpodService:
             )
             info.jupyterReady = ok
             info.jupyterNote = note
-            if not ok:
+            if ok:
+                info.jupyterNote = f"{note}. Run `rigpod jupyter {row['id']}` for the sign-in link."
+            else:
                 warnings.append(note)
             p8888 = port_by_container.get(8888)
             if p8888 and p8888.hostPort:
                 host_ip = "127.0.0.1" if p8888.hostIp in ("0.0.0.0", "::", "") else p8888.hostIp
-                # Include token in URL only when bound locally on loopback
-                if p8888.hostIp in ("127.0.0.1", "localhost", "::1") and token:
-                    info.jupyterUrl = f"http://127.0.0.1:{p8888.hostPort}/?token={token}"
+                info.jupyterUrl = f"http://{host_ip}:{p8888.hostPort}/"
+                if p8888.hostIp in ("127.0.0.1", "localhost", "::1"):
                     info.jupyterTunnelCommand = (
                         f"ssh -N -L {p8888.hostPort}:127.0.0.1:{p8888.hostPort} {ssh_target}"
                     )
-                else:
-                    info.jupyterUrl = f"http://{host_ip}:{p8888.hostPort}/"
 
         return info, warnings
+
+    async def get_jupyter_url(self, pod_id: str) -> JupyterUrlResponse:
+        """Return the sign-in link with its token. Kept out of every other response."""
+        row = self._require_running_pod(pod_id)
+        info = (
+            PodAccessInfo.model_validate_json(row["access_info_json"])
+            if row["access_info_json"]
+            else None
+        )
+        if not (info and info.jupyterReady and info.jupyterUrl and row["jupyter_token"]):
+            raise ConflictError(f"Jupyter is not running in pod {row['id']!r}")
+        token = self.secret_box.unseal(row["jupyter_token"])
+        return JupyterUrlResponse(
+            podId=row["id"],
+            jupyterUrl=f"{info.jupyterUrl}?token={token}",
+            jupyterTunnelCommand=info.jupyterTunnelCommand,
+        )
+
+    def _require_owned(self, state: ContainerState | None, pod_id: str) -> None:
+        """Refuse to change a container that belongs to another rigpod instance."""
+        if state is not None and not state.is_owned_by(self.config.instance_id, pod_id):
+            raise ConflictError(
+                f"Container {state.container_id} of pod {pod_id!r} belongs to another rigpod "
+                "instance (was this data directory copied or moved?). If you are sure it is "
+                f"unused, remove it with `docker rm -f {state.container_id}` and try again.",
+                details={"foreignContainer": True},
+            )
 
     @staticmethod
     def _compute_auto_stop_at(auto_stop_minutes: int | None) -> str | None:
@@ -456,7 +520,7 @@ class RigpodService:
 
         merged_env: dict[str, str] = {}
         if tmpl and tmpl["env_json"]:
-            merged_env.update(json.loads(tmpl["env_json"]))
+            merged_env.update(self.secret_box.unseal_env(tmpl["env_json"]))
         if req.env:
             merged_env.update(req.env)
 
@@ -473,14 +537,14 @@ class RigpodService:
             merged_ports = _ensure_port(merged_ports, 8888, "8888/http")
 
         ssh_public_key = self._resolve_ssh_public_key(req.sshPublicKey) if enable_ssh else None
-        jupyter_token = py_secrets.token_urlsafe(24) if enable_jupyter else None
 
-        merged_secrets: list[str] = []
-        if tmpl and tmpl["secret_names_json"]:
-            merged_secrets.extend(json.loads(tmpl["secret_names_json"]))
-        if req.secretNames:
-            merged_secrets.extend(req.secretNames)
-        secret_names = self._validate_secrets_exist(merged_secrets)
+        secret_names = self._validate_secrets_exist(
+            resolve_secret_names(
+                requested=req.secretNames,
+                inherited=json.loads(tmpl["secret_names_json"] or "[]") if tmpl else [],
+                image_changed=bool(tmpl) and image != tmpl["image"],
+            )
+        )
 
         volumes_resolved = self._resolve_volumes_for_pod(req.volumes or [])
 
@@ -555,7 +619,9 @@ class RigpodService:
         pod_id = f"pod-{uuid.uuid4().hex[:10]}"
         workspace_path = str(self.config.workspaces_dir / pod_id)
         fingerprint = (
-            json.dumps(canonical_request_fingerprint(req), sort_keys=True)
+            self.secret_box.fingerprint(
+                json.dumps(canonical_request_fingerprint(req), sort_keys=True)
+            )
             if req.requestKey is not None
             else None
         )
@@ -586,12 +652,11 @@ class RigpodService:
                 cpu_count=cpu_count,
                 keep_alive=keep_alive,
                 command=command,
-                env=merged_env,
+                env_json=self.secret_box.seal_env(merged_env),
                 ports_spec=merged_ports,
                 enable_ssh=enable_ssh,
                 ssh_public_key=ssh_public_key,
                 enable_jupyter=enable_jupyter,
-                jupyter_token=jupyter_token,
                 auto_stop_minutes=auto_stop_minutes,
                 volumes_json=json.dumps(volumes_resolved),
                 secret_names=secret_names,
@@ -772,7 +837,7 @@ class RigpodService:
         for sec_name in json.loads(row["secret_names_json"] or "[]"):
             sec_row = self.db.get_secret(sec_name)
             effective_env[sec_name] = self.secret_box.decrypt(sec_row["encrypted_value"])
-        effective_env.update(json.loads(row["env_json"] or "{}"))
+        effective_env.update(self.secret_box.unseal_env(row["env_json"]))
 
         shared_binds: list[VolumeBind] = []
         for v_entry in json.loads(row["volumes_json"] or "[]"):
@@ -822,7 +887,7 @@ class RigpodService:
         ws_size: int | None = None
         if include_workspace_size:
             ws_size = await asyncio.to_thread(
-                self.runtime.workspace_size_bytes, row["workspace_path"], row["image"]
+                self.runtime.workspace_size_bytes, row["workspace_path"]
             )
         qpos = self.db.get_queue_positions() if row["status"] == PodStatus.QUEUED.value else {}
         return self._row_to_pod(
@@ -836,6 +901,12 @@ class RigpodService:
 
         if cur_status in (PodStatus.PROVISIONING, PodStatus.STARTING):
             raise ConflictError(f"Cannot update pod {pid!r} while status is {cur_status.value}")
+
+        resolve_secret_names(
+            requested=req.secretNames,
+            inherited=json.loads(row["secret_names_json"] or "[]"),
+            image_changed=req.image is not None and req.image != row["image"],
+        )
 
         # Determine recreate-required changes vs live-only changes
         recreate_fields: list[str] = []
@@ -869,7 +940,7 @@ class RigpodService:
         if req.keepAlive is not None and bool(req.keepAlive) != bool(row["keep_alive"]):
             _mark_recreate("keepAlive", "keep_alive", 1 if req.keepAlive else 0)
         if req.env is not None:
-            _mark_recreate("env", "env_json", json.dumps(req.env))
+            _mark_recreate("env", "env_json", self.secret_box.seal_env(req.env))
         if req.workdir is not None and req.workdir != row["workdir"]:
             _mark_recreate("workdir", "workdir", req.workdir)
         if req.shmSizeMb is not None and req.shmSizeMb != row["shm_size_mb"]:
@@ -891,8 +962,6 @@ class RigpodService:
             updates["ssh_public_key"] = self._resolve_ssh_public_key(None)
         if req.enableJupyter is not None and bool(req.enableJupyter) != bool(row["enable_jupyter"]):
             _mark_recreate("enableJupyter", "enable_jupyter", 1 if req.enableJupyter else 0)
-            if new_enable_jup and not row["jupyter_token"]:
-                updates["jupyter_token"] = py_secrets.token_urlsafe(24)
 
         if req.ports is not None or req.enableSsh is not None or req.enableJupyter is not None:
             ports_list = (
@@ -937,6 +1006,10 @@ class RigpodService:
         self._lifecycle_busy.add(pid)
         try:
             if row["container_id"]:
+                self._require_owned(
+                    await asyncio.to_thread(self.runtime.inspect_container, row["container_id"]),
+                    pid,
+                )
                 await asyncio.to_thread(self.runtime.remove_container, row["container_id"], True)
             self.db.interrupt_running_processes(pid)
             self.db.release_gpus_for_pod(pid)
@@ -980,6 +1053,7 @@ class RigpodService:
             if container_id
             else None
         )
+        self._require_owned(c_state, pid)
         prev_gpu_ids: list[str] = json.loads(row["assigned_gpu_ids_json"] or "[]")
 
         must_recreate = c_state is None
@@ -1121,6 +1195,9 @@ class RigpodService:
             stopped_at = row["stopped_at"] or utc_now_iso()
 
             if container_id:
+                self._require_owned(
+                    await asyncio.to_thread(self.runtime.inspect_container, container_id), pid
+                )
                 state = await asyncio.to_thread(
                     self.runtime.stop_container, container_id, req.timeoutSeconds
                 )
@@ -1170,6 +1247,9 @@ class RigpodService:
             deleted_container = False
             container_id = row["container_id"]
             if container_id:
+                self._require_owned(
+                    await asyncio.to_thread(self.runtime.inspect_container, container_id), pid
+                )
                 deleted_container = await asyncio.to_thread(
                     self.runtime.remove_container, container_id, True
                 )
@@ -1178,7 +1258,7 @@ class RigpodService:
             released_gpus = self.db.release_gpus_for_pod(pid)
 
             deleted_ws, removed_bytes = await asyncio.to_thread(
-                self.runtime.cleanup_workspace, row["workspace_path"], row["image"]
+                self.runtime.cleanup_workspace, row["workspace_path"]
             )
 
             self.db.delete_pod_record(pid)
@@ -1232,6 +1312,7 @@ class RigpodService:
             c_state = (
                 await asyncio.to_thread(self.runtime.inspect_container, cid) if cid else None
             )
+            self._require_owned(c_state, pod_id)
             if c_state is not None:
                 state = await asyncio.to_thread(self.runtime.start_container, cid)
             else:
@@ -1488,7 +1569,7 @@ class RigpodService:
             gpu_shared=req.gpuShared,
             command=req.command,
             keep_alive=req.keepAlive,
-            env=req.env,
+            env_json=self.secret_box.seal_env(req.env),
             ports_spec=req.ports,
             shm_size_mb=req.shmSizeMb,
             memory_limit_mb=req.memoryLimitMb,
@@ -1539,7 +1620,7 @@ class RigpodService:
         size: int | None = None
         if include_size:
             size = await asyncio.to_thread(
-                self.runtime.workspace_size_bytes, row["host_path"], None
+                self.runtime.workspace_size_bytes, row["host_path"]
             )
         return self._row_to_volume(row, size_bytes=size)
 
@@ -1554,7 +1635,7 @@ class RigpodService:
                 details={"attachedPodIds": attached_pods, "attachedEndpointIds": attached_eps},
             )
         deleted_dir, removed_bytes = await asyncio.to_thread(
-            self.runtime.cleanup_workspace, row["host_path"], None
+            self.runtime.cleanup_workspace, row["host_path"]
         )
         self.db.delete_volume_record(row["id"])
         return DeleteVolumeResponse(
@@ -1654,7 +1735,9 @@ class RigpodService:
         # Filter strictly to pod containers (worker containers have pod_id=None)
         pod_containers = [c for c in managed if c.pod_id]
         by_cid = {c.container_id: c for c in pod_containers}
-        by_pod_id = {c.pod_id: c for c in pod_containers if c.pod_id}
+        by_pod_id = {
+            c.pod_id: c for c in pod_containers if c.instance_id == self.config.instance_id
+        }
 
         now = datetime.now(UTC)
         pods_to_auto_stop: list[str] = []
@@ -1846,7 +1929,7 @@ class RigpodService:
         )
         ports_raw = json.loads(row["ports_bound_json"] or "[]")
         ports = [PortMapping.model_validate(p) for p in ports_raw]
-        env_raw = json.loads(row["env_json"] or "{}")
+        env_raw = self.secret_box.unseal_env_for_display(row["env_json"])
         secret_names: list[str] = json.loads(row["secret_names_json"] or "[]")
         redacted = redact_env(env_raw)
         for sn in secret_names:
@@ -1930,8 +2013,7 @@ class RigpodService:
             signalSent=signal_sent,
         )
 
-    @staticmethod
-    def _row_to_template(row: dict[str, Any]) -> TemplateResponse:
+    def _row_to_template(self, row: dict[str, Any]) -> TemplateResponse:
         return TemplateResponse(
             templateId=row["id"],
             name=row["name"],
@@ -1941,7 +2023,7 @@ class RigpodService:
             gpuShared=bool(row["gpu_shared"]),
             command=json.loads(row["command_json"]) if row["command_json"] else None,
             keepAlive=bool(row["keep_alive"]),
-            env=redact_env(json.loads(row["env_json"] or "{}")),
+            env=redact_env(self.secret_box.unseal_env_for_display(row["env_json"])),
             ports=json.loads(row["ports_spec_json"] or "[]"),
             shmSizeMb=row["shm_size_mb"],
             memoryLimitMb=row["memory_limit_mb"],

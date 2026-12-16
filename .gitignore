@@ -15,3 +15,17 @@ build/
 PLAN.md
 SERVERLESS_PLAN.md
 REMOTE_ACCESS_PLAN.md
+
+# Credentials and rigpod runtime state. Keep data_root and config outside the checkout anyway.
+.env
+.env.*
+!.env.example
+.master.key
+*.key
+*.pem
+id_rsa*
+id_ed25519*
+/config.toml
+*.db.bak-*
+*.db-journal
+*.sock

@@ -18,27 +18,35 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
           enable-cache: true
-      - name: Install dependencies
-        run: uv sync --python ${{ matrix.python-version }} --extra dev
+      - name: Install locked dependencies
+        run: uv sync --locked --python ${{ matrix.python-version }} --extra dev
       - name: Lint with ruff
-        run: uv run --python ${{ matrix.python-version }} ruff check src tests
+        run: uv run --no-sync ruff check src tests scripts
       - name: Run unit tests
-        run: uv run --python ${{ matrix.python-version }} pytest -v -m "not docker"
+        run: uv run --no-sync pytest -v -m "not docker"
 
   docker-integration:
     name: Docker CPU Integration Tests (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
           enable-cache: true
-      - name: Install dependencies
-        run: uv sync --python 3.12 --extra dev
+      - name: Install locked dependencies
+        run: uv sync --locked --python 3.12 --extra dev
       - name: Pre-pull test images
         run: |
           docker pull alpine:3.20
@@ -46,16 +54,31 @@ jobs:
       - name: Run real Docker integration tests
         env:
           RIGPOD_DOCKER_TESTS: "1"
-        run: uv run --python 3.12 pytest -v -m docker
+        run: uv run --no-sync pytest -v -m docker
 
   package-build:
     name: Build & Smoke-Test Wheel
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          require-checksums: true
+          enable-cache: false
+      - name: Plant private-looking files that must not be packaged
+        run: |
+          for dir in . src/rigpod tests skill/rigpod docs; do
+            for name in .env .master.key config.toml rigpod.db.bak-v1 notes.txt; do
+              echo "must-not-be-packaged" > "$dir/$name"
+            done
+          done
       - name: Build sdist and wheel
-        run: uv build
+        run: uv build --python 3.12 --build-constraints build-constraints.txt --require-hashes
+      - name: Check archive contents
+        run: python3 scripts/check_dist.py
       - name: Smoke-test installed wheel
         run: |
           uv venv --python 3.12 /tmp/smoke-venv

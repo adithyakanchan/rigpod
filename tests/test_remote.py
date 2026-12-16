@@ -51,6 +51,7 @@ def host(monkeypatch: pytest.MonkeyPatch) -> FakeHost:
     fake = FakeHost()
     monkeypatch.setattr(remote, "_run", fake.run)
     monkeypatch.setattr(remote.shutil, "which", lambda name: fake.paths.get(name))
+    monkeypatch.setattr(remote, "HOST_KEY_DIR", Path("/nonexistent"))
     monkeypatch.setattr(remote.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_name=fake.user))
     return fake
 
@@ -204,3 +205,18 @@ def test_run_keeps_stderr_out_and_survives_failures(monkeypatch):
 
     monkeypatch.setattr(remote.subprocess, "run", _timeout)
     assert remote._run(["tailscale"]) == (1, "")
+
+
+def test_host_key_fingerprints_are_shown_for_first_connection(
+    invoke, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    out = invoke().output
+    assert "ssh-keygen -lf" in out  # keys unreadable: explain how to look them up
+
+    # Key and fingerprint pair produced by `ssh-keygen -lf`.
+    (tmp_path / "ssh_host_ed25519_key.pub").write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHpRXAg4jRK6h8IFZCJsw6HVsHNaV8MLRkstZjN8fIaY root@server\n")
+    (tmp_path / "ssh_host_rsa_key.pub").write_text("ssh-rsa not-base64!\n")
+    monkeypatch.setattr(remote, "HOST_KEY_DIR", tmp_path)
+    out = invoke().output
+    assert "ED25519 SHA256:lxBsZa2XrlU7CU4Bl3bpL0CpeRJe80OyRggUYv6cxd0\n" in out
+    assert "ssh-keygen" not in out and "RSA" not in out

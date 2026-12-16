@@ -274,7 +274,7 @@ async def test_ssh_and_jupyter_flags_and_validation(
     assert pod.accessInfo.sshCommand and "ssh -p" in pod.accessInfo.sshCommand
     assert pod.accessInfo.sshJumpCommand and "ssh -J gpu" in pod.accessInfo.sshJumpCommand
     assert pod.accessInfo.jupyterReady is True
-    assert pod.accessInfo.jupyterUrl and "?token=" in pod.accessInfo.jupyterUrl
+    assert pod.accessInfo.jupyterUrl and "token" not in pod.accessInfo.jupyterUrl
     assert pod.accessInfo.jupyterTunnelCommand and "ssh -N -L" in pod.accessInfo.jupyterTunnelCommand
     assert len(fake_runtime.ssh_calls) == 1
     assert len(fake_runtime.jupyter_calls) == 1

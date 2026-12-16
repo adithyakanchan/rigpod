@@ -282,7 +282,6 @@ class FakeRuntime:
         network_name: str,
         gateway_ip: str,
         port: int,
-        preferred_image: str | None = None,
     ) -> tuple[bool, str]:
         self.bridge_probe_count += 1
         if self.bridge_reachable:
@@ -503,9 +502,7 @@ class FakeRuntime:
                 text = text[-max_bytes:]
             return LogsResult(logs=text, next_since=utc_now_iso(), truncated=truncated)
 
-    def workspace_size_bytes(
-        self, workspace_path: str, preferred_image: str | None = None
-    ) -> int | None:
+    def workspace_size_bytes(self, workspace_path: str) -> int | None:
         ws = Path(workspace_path)
         if not ws.exists():
             return 0
@@ -521,9 +518,7 @@ class FakeRuntime:
                         pass
         return total
 
-    def cleanup_workspace(
-        self, workspace_path: str, preferred_image: str | None = None
-    ) -> tuple[bool, int | None]:
+    def cleanup_workspace(self, workspace_path: str) -> tuple[bool, int | None]:
         ws = Path(workspace_path)
         if not ws.exists():
             return False, 0

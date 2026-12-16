@@ -6,7 +6,7 @@ Turn your own Linux GPU machine into a local cloud-style GPU pod host for AI age
 
 - **Local control plane, zero cloud lock-in**: Runs directly on your Linux machine using Docker Engine, NVIDIA Container Toolkit (CDI preferred, legacy runtime fallback), NVML, and SQLite.
 - **Built for AI agents and humans**: Ships with a 38-tool MCP stdio server (`rigpod mcp`), a full CLI (`rigpod`), a host diagnostics tool (`rigpod doctor`), and a standard `SKILL.md` workflow guide.
-- **Safe remote access over SSH**: `rigpod serve` listens **only** on a private `0600` Unix domain socket inside a `0700` directory—no exposed network port or bearer token required. Remote machines connect through `ssh -T <host> '~/.local/bin/rigpod' mcp`.
+- **Safe remote access over SSH**: The management API listens **only** on a private `0600` Unix domain socket inside a `0700` directory, never on a network port, so there is no bearer token to manage. Remote machines connect through `ssh -T <host> '~/.local/bin/rigpod' mcp`.
 - **Reliable long GPU jobs**: `exec-pod` is capped at 25 seconds with full process-group cleanup on timeout; `start-process` launches detached process-group jobs that survive `rigpod serve` restarts and stop cleanly (`TERM` → grace → `KILL`) with `/proc/<pid>/stat` start-time verification.
 - **Full convenience & local serverless layer**: Exclusive or opt-in shared GPU scheduling, FIFO GPU queue, timed auto-stop, live/recreate `update-pod`, optional SSH and Jupyter access, reusable templates, shared persistent volumes, encrypted secrets, private container registries, and **scale-to-zero local serverless endpoints** (`http` and `sdk` worker modes) with automatic idle-worker GPU preemption.
 
@@ -84,6 +84,18 @@ no_new_privileges = false
 min_free_disk_gb = 5.0
 reconcile_interval_seconds = 10.0
 
+# Copy proxy settings from ~/.docker/config.json into pods and workers. Off by default because
+# proxy URLs often contain a password that every container could then read.
+# inject_docker_proxy = true
+
+# Image for the short-lived helper that measures and deletes workspaces and volumes. The default
+# is a specific Alpine build, pulled when first needed. rigpod never substitutes another image,
+# so on an offline machine load this one yourself or name one you already have.
+# helper_image = "alpine@sha256:..."
+
+# Public key for pods with SSH enabled. Required if ~/.ssh holds several different keys.
+# default_ssh_public_key = "ssh-ed25519 AAAA... you@laptop"
+
 # Optional: owner-only extra host mounts (read-only by default; never modifiable via MCP tools)
 # [[extra_mounts]]
 # host_path = "/srv/datasets"
@@ -130,7 +142,7 @@ ssh-copy-id -i ~/.ssh/id_ed25519.pub gpu
 
 On Windows, or if the server has password login disabled, add the contents of `id_ed25519.pub` as a new line in `~/.ssh/authorized_keys` on the server yourself.
 
-Connect once and accept the host key, then check that an agent can connect without being asked anything:
+The first connection shows the server's key fingerprint. Before you accept it, check that it matches one printed on the server itself by `rigpod remote-setup`, or by `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. Then check that an agent can connect without being asked anything:
 
 ```bash
 ssh gpu
@@ -167,7 +179,7 @@ Your agent configuration stays the same, and the alias keeps working at home.
 - **Other services become reachable too.** Anything on the server listening on `0.0.0.0` can be reached by every device your Tailscale policy allows, and UFW rules may not block it. Restrict access in Tailscale before inviting anyone else.
 - **Key expiry.** Tailscale signs servers out after a set period unless you [disable key expiry](https://tailscale.com/docs/features/access-control/key-expiry) for that machine. Do this only for a server you trust, not for laptops.
 - **Tailscale SSH.** If it is on, agents can get stuck on a browser sign-in. `rigpod remote-setup` detects this and explains how to turn it off without locking yourself out.
-- **SSH into pods.** Unless you pass `sshPublicKey` or set `default_ssh_public_key`, rigpod uses the first key in the server's `~/.ssh/authorized_keys`, which may belong to another laptop.
+- **SSH into pods.** rigpod uses the SSH key it finds on the server if there is only one. If there are several, pass `sshPublicKey` or set `default_ssh_public_key` to say which one may log in.
 - **Using a different alias.** Set `ssh_host` in `config.toml` to match and restart rigpod. Running pods show the old connection commands until they are restarted.
 
 **If step 4 of the printed instructions fails:**
@@ -178,7 +190,7 @@ Your agent configuration stays the same, and the alias keeps working at home.
 | Connection times out | Both devices are online in the [admin console](https://login.tailscale.com/admin/machines), your access policy allows port 22, and the server's firewall allows SSH on `tailscale0` |
 | Connection refused | The SSH server is running and listening on all addresses; if it uses a custom port, add `Port` to the alias |
 | `Permission denied` | Your key is in the server's `authorized_keys` and loaded on the laptop |
-| `Host key verification failed` | Connect once with plain `ssh gpu` and accept the key |
+| `Host key verification failed` | Connect once with plain `ssh gpu` and compare the fingerprint with the one `rigpod remote-setup` prints on the server. If SSH warns that the key **changed**, find out why before accepting it |
 
 To undo this, put the old `HostName` back.
 
@@ -277,7 +289,7 @@ Clients that don't load skills still receive concise workflow instructions autom
 Define multiple GPU model endpoints on a single GPU machine (e.g. Whisper, Flux, vLLM, or serverless worker SDK containers) with `minWorkers: 0` and an `idleTimeoutSeconds`. When a job arrives, `rigpod` starts a worker container, runs the job, returns JSON output (or incremental stream chunks), and scales back to zero when idle to free VRAM. If a pod or competing endpoint needs the GPU while a worker is idle, `rigpod` preempts the idle worker immediately without waiting for the idle timeout.
 
 - **`http` mode**: Wraps any HTTP server container (`--mode http --http-port 8000 --http-health-path /health --http-invoke-path /invoke`). Servers inside worker containers should bind to `0.0.0.0`.
-- **`sdk` mode**: Runs unmodified pull-based serverless worker images over an isolated Docker bridge (`rigpod0`, ICC disabled) with per-worker SHA-256 tokens, peer-IP checks, streaming chunks, progress updates, cancellation, and startup fitness-check handling. Attach a shared volume (`--volume hf-cache:/root/.cache/huggingface:rw`) so cold starts reuse cached model weights.
+- **`sdk` mode**: Runs unmodified pull-based serverless worker images over an isolated Docker bridge (`rigpod0`, ICC disabled) with per-worker tokens (stored as SHA-256 hashes), peer-IP checks, streaming chunks, progress updates, cancellation, and startup fitness-check handling. Attach a shared volume (`--volume hf-cache:/root/.cache/huggingface:rw`) so cold starts reuse cached model weights.
 
 ---
 
@@ -291,7 +303,7 @@ rigpod remote-setup                          # how to reach this server from any
 
 # Shared volumes, secrets, registries, and templates
 rigpod volumes create --name hf-cache --description "HuggingFace cache"
-rigpod secrets set HF_TOKEN                  # prompts securely (or --value-stdin)
+rigpod secrets set HF_TOKEN                  # prompts privately (or --value-stdin)
 rigpod registries add --name ghcr --server ghcr.io --username myuser --password-stdin
 rigpod templates create --name pytorch25 \
   --image pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime \
@@ -314,6 +326,7 @@ rigpod pods list
 rigpod pods get <pod-id> --workspace-size
 rigpod pods update <pod-id> --auto-stop-minutes 60
 rigpod shell <pod-id>
+rigpod jupyter <pod-id>                      # sign-in link for a pod created with --jupyter
 rigpod cp <pod-id>:/workspace/model.pt ./model.pt
 
 # Short commands (<= 25s) & long-running GPU jobs
@@ -345,23 +358,59 @@ rigpod endpoints delete whisper
 
 ## Security Model
 
-Anyone who can talk to `rigpod` controls Docker containers on the host, so the security boundary is your OS / SSH login. Within that boundary:
+**Anyone who can use rigpod effectively has root on the GPU machine.** It controls Docker, and [Docker access is equivalent to root](https://docs.docker.com/engine/install/linux-postinstall/). Your OS and SSH logins are the security boundary. Treat the agents you connect, the images you run, and anyone who can write to your shared volumes as trusted. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-- **Private Unix socket**: Mode `0600` inside a `0700` directory; no listening TCP port.
-- **No privileged containers**: Pods always run with `privileged=False`, `--init`, `restart_policy=no`, no host namespaces, no Docker/rigpod socket access, and reject caller-supplied devices, capabilities, sysctls, security options, or `NVIDIA_VISIBLE_DEVICES`.
-- **GPU isolation**: CPU pods (`gpuCount=0`) always receive `NVIDIA_VISIBLE_DEVICES=void`.
-- **Safe workspace & volume cleanup**: Root-owned files created by pods are measured and deleted inside a short-lived `--network none` helper container mounting only that directory, preventing symlink escapes onto the host.
-- **Container-only job files**: Job logs, PIDs, and exit codes live inside the container (`/tmp/.rigpod-jobs/<id>`) and are read strictly via `docker exec`, never by opening host paths.
-- **Encrypted secrets & registries**: Stored secrets and private registry passwords are encrypted at rest with Fernet using a `0600` master key (`<data_root>/.master.key`), never returned in API/MCP responses, and all environment values are redacted on read.
-- **Not a multi-tenant sandbox**: Containers share the host Linux kernel; do not run untrusted hostile code.
+### Network
+
+| Listener | Address | Who can reach it |
+|---|---|---|
+| Management API | Unix socket, mode `0600` in a `0700` directory | Only the account running rigpod |
+| Worker callbacks (TCP) | Docker bridge gateway, `172.30.240.1:18787` by default | The host and its containers. Everything except a health check needs that worker's own token, sent from its own IP address |
+| Published pod ports | `127.0.0.1` by default | Any local user, or you through an SSH tunnel |
+
+- The callback listener starts only once an `sdk`-mode endpoint needs a worker. It never binds to `0.0.0.0` and has no management functions. It isn't published to your network, but a machine on the same LAN could route to it unless the host's firewall blocks that.
+- Serverless workers run on a separate bridge where containers can't reach each other. rigpod refuses to use an existing Docker network with that name unless its settings match.
+- **Pods share Docker's default bridge, so they can usually reach each other's ports directly**, even ports published only on `127.0.0.1`. Use authentication for services inside pods.
+- On Docker Engine versions before 28, other machines on the same local network could reach ports published on `127.0.0.1` in [some configurations](https://docs.docker.com/engine/network/port-publishing/). Use Engine 28 or newer.
+
+### Containers and files
+
+- **No privileged containers**: pods run with `privileged=False` and no host namespaces or Docker socket. Requests can't add devices, capabilities, sysctls, or security options. CPU pods (`gpuCount=0`) always receive `NVIDIA_VISIBLE_DEVICES=void`.
+- **Workspace and volume cleanup**: files are measured and deleted in a short-lived container that has no network and mounts only that directory, so symlinks can't lead onto the host. Its image is pinned by digest.
+- **Job files stay in the container**: logs, PIDs, and exit codes are read through `docker exec`, never by opening host paths.
+- **Several rigpod instances can share a Docker daemon**: each one only stops or removes its own containers. Ownership follows the `data_root` path, so **delete your pods and endpoints before moving it**.
+- **Not a multi-tenant sandbox**: containers share the host's Linux kernel. Don't run hostile code.
+
+### Credentials
+
+- **Encrypted at rest**: secrets, registry passwords, environment values, and Jupyter tokens are encrypted with the key in `<data_root>/.master.key`. Responses show environment values as `***REDACTED***`.
+- **Not encrypted**: job inputs, outputs, and stream chunks, plus anything your workloads write to disk or logs. Don't put credentials in job inputs.
+- **Entering secrets**: run `rigpod secrets set NAME` and type the value at the prompt. A value passed as an argument stays in your shell history, and one given to an agent stays in its transcript.
+- **Jupyter**: `rigpod jupyter <pod>` prints the sign-in link. The token changes each time the pod starts and never appears in `list-pods` or `get-pod`.
+- **Backups**: store `.master.key` separately from the database, because the two together reveal everything. Without the key you can still list, stop, and delete pods, but not start anything that uses stored credentials.
+
+### Which secrets a container receives
+
+`secretNames` (`--secret` on the command line) follows the same rules for pods and serverless endpoints:
+
+| You pass | The container receives |
+|---|---|
+| Nothing | The secrets of its template, or on an update the ones it already has |
+| A list | Exactly that list |
+| `[]` or `--no-secrets` | None |
+| Nothing, but with a different `image` than the template or current container | Nothing is created or changed. rigpod stops and asks which secrets the new image may have |
+
+Plain `env` values work differently. A template's values are always passed on, **even to a different image**, and any you set are added on top. Keep credentials in secrets, not in a template's `env`.
 
 ## Development & Testing
 
 ```bash
-uv sync --python 3.12 --extra dev
-uv run ruff check src tests
-uv run pytest -v
+uv sync --locked --python 3.12 --extra dev
+uv run ruff check src tests scripts
+uv run pytest -v -m "not docker"
 ```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before running the Docker tests or a development version next to a rigpod you rely on.
 
 ## License
 

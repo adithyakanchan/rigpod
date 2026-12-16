@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rigpod"
-version = "0.3.0"
+version = "0.4.0"
 description = "Run and manage GPU pods on your own Linux machine via MCP and CLI."
 readme = "README.md"
 license = "Apache-2.0"
@@ -52,8 +52,23 @@ dev = [
 [project.scripts]
 rigpod = "rigpod.cli:main"
 
+# Allowlists: an untracked file in a checkout (.env, keys, databases) must never be packaged.
+# scripts/check_dist.py verifies the result in CI.
 [tool.hatch.build.targets.wheel]
-packages = ["src/rigpod"]
+only-include = ["src/rigpod"]
+include = ["/src/rigpod/**/*.py"]
+sources = ["src"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/rigpod/**/*.py",
+    "/tests/*.py",
+    "/skill/rigpod/SKILL.md",
+    "/systemd/rigpod.service",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

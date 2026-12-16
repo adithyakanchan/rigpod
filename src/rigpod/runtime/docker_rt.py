@@ -18,6 +18,7 @@ import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.types import DeviceRequest, IPAMConfig, IPAMPool, LogConfig
 
+from rigpod.config import DEFAULT_HELPER_IMAGE
 from rigpod.errors import ConflictError, RigpodError, ServiceUnavailableError
 from rigpod.models import PortMapping, PullProgress, parse_port_spec
 from rigpod.runtime.base import (
@@ -155,6 +156,22 @@ kill -s "$sig" -- "-$pid" 2>/dev/null || kill -s "$sig" "$pid" 2>/dev/null || tr
 echo "SIGNALLED"
 """
 
+# The token arrives in the environment, not argv, because argv is visible to every user on the
+# host. Config files in JUPYTER_CONFIG_PATH outrank the image's own, so an image that ships an
+# empty token cannot turn authentication off.
+_JUPYTER_SCRIPT = r"""
+umask 077
+rm -rf /tmp/.rigpod-jupyter.*
+cfg=$(mktemp -d /tmp/.rigpod-jupyter.XXXXXX) || exit 1
+for name in jupyter_server_config jupyter_lab_config jupyter_notebook_config; do
+  printf '{"ServerApp":{"token":"%s"},"IdentityProvider":{"token":"%s"},"NotebookApp":{"token":"%s"}}\n' \
+    "$JUPYTER_TOKEN" "$JUPYTER_TOKEN" "$JUPYTER_TOKEN" > "$cfg/$name.json" || exit 1
+done
+JUPYTER_CONFIG_PATH="$cfg${JUPYTER_CONFIG_PATH:+:$JUPYTER_CONFIG_PATH}"
+export JUPYTER_CONFIG_PATH
+exec jupyter "$1" --ip=0.0.0.0 --port=8888 --no-browser --allow-root "--ServerApp.root_dir=$2"
+"""
+
 
 def is_selinux_enforcing() -> bool:
     enforce = Path("/sys/fs/selinux/enforce")
@@ -277,10 +294,12 @@ class DockerRuntime:
     def __init__(
         self,
         *,
-        helper_image: str = "alpine:3.20",
+        helper_image: str = DEFAULT_HELPER_IMAGE,
         ssh_host: str | None = None,
+        inject_docker_proxy: bool = False,
     ) -> None:
         self._helper_image = helper_image
+        self._inject_docker_proxy = inject_docker_proxy
         self._ssh_host = ssh_host
         self._client: docker.DockerClient | None = None
         self._lock = threading.Lock()
@@ -473,6 +492,7 @@ class DockerRuntime:
             "command": cmd,
             "working_dir": spec.workdir,
             "environment": env,
+            "use_config_proxy": self._inject_docker_proxy,
             "volumes": volumes,
             "ports": ports_cfg or None,
             "shm_size": f"{spec.shm_size_mb}m",
@@ -538,25 +558,37 @@ class DockerRuntime:
             net = client.networks.get(network_name)
             net.reload()
             attrs = net.attrs or {}
-            driver = attrs.get("Driver")
+            labels = attrs.get("Labels") or {}
             opts = attrs.get("Options") or {}
             ipam_cfgs = (attrs.get("IPAM") or {}).get("Config") or []
-            cur_gw = ipam_cfgs[0].get("Gateway") if ipam_cfgs else None
-            cur_sub = ipam_cfgs[0].get("Subnet") if ipam_cfgs else None
-            if (
-                driver == "bridge"
-                and cur_gw == gateway
-                and cur_sub == subnet
-                and opts.get("com.docker.network.bridge.name") == bridge_name
-                and opts.get("com.docker.network.bridge.enable_icc") == "false"
-            ):
+            pool = ipam_cfgs[0] if len(ipam_cfgs) == 1 else {}
+            managed = labels.get(MANAGED_LABEL) == "true"
+            checks = {
+                "managed by rigpod": managed,
+                "driver bridge": attrs.get("Driver") == "bridge",
+                f"gateway {gateway}": pool.get("Gateway") == gateway,
+                f"subnet {subnet}": pool.get("Subnet") == subnet,
+                f"interface {bridge_name}": opts.get("com.docker.network.bridge.name")
+                == bridge_name,
+                "container-to-container traffic disabled": opts.get(
+                    "com.docker.network.bridge.enable_icc"
+                )
+                == "false",
+            }
+            unmet = [name for name, ok in checks.items() if not ok]
+            if not unmet:
                 return gateway, False
-            # Validate existing network if owned by rigpod; if misconfigured and empty, recreate
-            labels = attrs.get("Labels") or {}
-            if labels.get(MANAGED_LABEL) == "true" and not (attrs.get("Containers") or {}):
+            # Recreate our own network when nothing uses it. Never run workers on any other
+            # mismatch: they would lose the isolation that the callback server relies on.
+            if managed and not (attrs.get("Containers") or {}):
                 net.remove()
-            elif cur_gw:
-                return str(cur_gw), False
+            else:
+                raise ConflictError(
+                    f"Docker network {network_name!r} exists but is not: {', '.join(unmet)}. "
+                    f"Remove it with `docker network rm {network_name}`, or set a different "
+                    "`serverless_network_name` in config.toml.",
+                    details={"unmetNetworkRequirements": unmet},
+                )
         except NotFound:
             pass
 
@@ -630,6 +662,7 @@ class DockerRuntime:
             "image": spec.image,
             "name": spec.container_name,
             "environment": env,
+            "use_config_proxy": self._inject_docker_proxy,
             "volumes": volumes or None,
             "network": spec.network_name,
             "shm_size": f"{spec.shm_size_mb}m",
@@ -690,12 +723,11 @@ class DockerRuntime:
         network_name: str,
         gateway_ip: str,
         port: int,
-        preferred_image: str | None = None,
     ) -> tuple[bool, str]:
         """Verify a container on `network_name` can reach the host callback server on gateway_ip:port."""
-        img = self._pick_helper_image(preferred_image)
+        img = self._ensure_helper_image()
         if not img:
-            return False, "No local image available for bridge reachability probe"
+            return False, f"Helper image {self._helper_image} is missing and could not be pulled"
         client = self._get_client()
         probe_script = (
             f"if command -v python3 >/dev/null 2>&1; then "
@@ -712,6 +744,7 @@ class DockerRuntime:
                 entrypoint=["sh", "-c"],
                 command=[probe_script],
                 network=network_name,
+                use_config_proxy=False,
                 privileged=False,
                 remove=True,
                 stderr=True,
@@ -1221,38 +1254,26 @@ class DockerRuntime:
             truncated=truncated,
         )
 
-    def _pick_helper_image(self, preferred_image: str | None) -> str | None:
+    def _ensure_helper_image(self) -> str | None:
+        """Return the operator-configured helper image. Never substitutes another local image."""
         client = self._get_client()
-        candidates: list[str] = []
-        if preferred_image:
-            candidates.append(preferred_image)
-        candidates.append(self._helper_image)
-        for img in candidates:
-            try:
-                client.images.get(img)
-                return img
-            except ImageNotFound:
-                continue
-        # Fallback to any locally available image before attempting a pull
-        local = client.images.list()
-        for im in local:
-            if im.tags:
-                return im.tags[0]
+        try:
+            client.images.get(self._helper_image)
+            return self._helper_image
+        except ImageNotFound:
+            pass
         try:
             client.images.pull(self._helper_image)
             return self._helper_image
-        except Exception:
+        except Exception as exc:
+            logger.warning("Could not pull helper image %s: %s", self._helper_image, exc)
             return None
 
-    def workspace_size_bytes(
-        self,
-        workspace_path: str,
-        preferred_image: str | None = None,
-    ) -> int | None:
+    def workspace_size_bytes(self, workspace_path: str) -> int | None:
         ws = Path(workspace_path)
         if not ws.exists():
             return 0
-        img = self._pick_helper_image(preferred_image)
+        img = self._ensure_helper_image()
         if not img:
             return None
         client = self._get_client()
@@ -1264,6 +1285,7 @@ class DockerRuntime:
                 command=["set -- $(du -sk /target); echo \"$1\""],
                 volumes={str(ws): {"bind": "/target", "mode": "ro"}},
                 network_mode="none",
+                use_config_proxy=False,
                 privileged=False,
                 remove=True,
                 stderr=False,
@@ -1274,18 +1296,14 @@ class DockerRuntime:
             logger.debug("Helper workspace size check failed for %s: %s", workspace_path, exc)
             return None
 
-    def cleanup_workspace(
-        self,
-        workspace_path: str,
-        preferred_image: str | None = None,
-    ) -> tuple[bool, int | None]:
+    def cleanup_workspace(self, workspace_path: str) -> tuple[bool, int | None]:
         """Delete root-owned workspace files safely using a short-lived helper container."""
         ws = Path(workspace_path)
         if not ws.exists():
             return False, 0
 
-        size_bytes = self.workspace_size_bytes(workspace_path, preferred_image=preferred_image)
-        img = self._pick_helper_image(preferred_image)
+        size_bytes = self.workspace_size_bytes(workspace_path)
+        img = self._ensure_helper_image()
         if img:
             client = self._get_client()
             try:
@@ -1299,6 +1317,7 @@ class DockerRuntime:
                     ],
                     volumes={str(ws): {"bind": "/target", "mode": "rw"}},
                     network_mode="none",
+                    use_config_proxy=False,
                     privileged=False,
                     remove=True,
                 )
@@ -1316,7 +1335,8 @@ class DockerRuntime:
                 return True, size_bytes
             except OSError as exc:
                 raise RigpodError(
-                    f"Failed to remove workspace directory {workspace_path}: {exc}",
+                    f"Failed to remove workspace directory {workspace_path}: {exc}. If it holds "
+                    f"root-owned files, make sure the helper image {self._helper_image} can be pulled.",
                     status_code=500,
                     code="workspace_cleanup_failed",
                 ) from exc
@@ -1408,17 +1428,13 @@ exit 127
             )
 
         subcmd = "lab" if mode == "LAB" else "notebook"
-        cmd = [
-            "jupyter",
-            subcmd,
-            "--ip=0.0.0.0",
-            "--port=8888",
-            "--no-browser",
-            "--allow-root",
-            f"--ServerApp.token={token}",
-            f"--ServerApp.root_dir={workdir}",
-        ]
-        self._raw_exec(container_id, cmd, workdir=workdir, detach=True)
+        self._raw_exec(
+            container_id,
+            ["sh", "-c", _JUPYTER_SCRIPT, "rigpod-jupyter", subcmd, workdir],
+            workdir=workdir,
+            env={"JUPYTER_TOKEN": token},
+            detach=True,
+        )
         return True, f"Jupyter {subcmd} started on container port 8888"
 
     def iter_container_events(

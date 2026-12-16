@@ -165,8 +165,21 @@ async def test_mcp_server_registers_all_13_tools_and_executes_end_to_end(
     assert tool_by_name["list-pods"].annotations.read_only_hint is True
     assert tool_by_name["delete-pod"].annotations.destructive_hint is True
     assert tool_by_name["stop-process"].annotations.destructive_hint is True
-    assert tool_by_name["start-pod"].annotations.destructive_hint is False
-    assert tool_by_name["stop-pod"].annotations.destructive_hint is False
+    # Anything that runs caller-chosen code or discards state must be marked destructive
+    for name in (
+        "create-pod",
+        "update-pod",
+        "start-pod",
+        "stop-pod",
+        "exec-pod",
+        "start-process",
+        "create-secret",
+        "create-endpoint",
+        "update-endpoint",
+    ):
+        assert tool_by_name[name].annotations.destructive_hint is True, name
+    for name in ("exec-pod", "start-process", "run-job"):
+        assert tool_by_name[name].annotations.open_world_hint is True, name
 
     # Call tools end-to-end through MCPServer -> RigpodClient -> FastAPI -> RigpodService
     def _parse_mcp_result(res):

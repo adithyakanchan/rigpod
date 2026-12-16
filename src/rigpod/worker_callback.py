@@ -53,13 +53,19 @@ def create_worker_callback_app(
     ) -> tuple[dict[str, Any] | None, Response | None]:
         auth_hdr = request.headers.get("authorization")
         peer_ip = request.client.host if request.client else None
-        wrow, code, detail = serverless.verify_worker_auth(
-            endpoint_id=endpoint_id,
-            worker_id=worker_id,
-            auth_header=auth_hdr,
-            peer_ip=peer_ip,
-            enforce_peer_ip=enforce_peer_ip,
-        )
+        deadline = time.monotonic() + 5.0
+        while True:
+            wrow, code, detail = serverless.verify_worker_auth(
+                endpoint_id=endpoint_id,
+                worker_id=worker_id,
+                auth_header=auth_hdr,
+                peer_ip=peer_ip,
+                enforce_peer_ip=enforce_peer_ip,
+            )
+            # 429: valid token, but the container's address is not recorded yet.
+            if code != 429 or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.1)
         if wrow is None:
             if code == 401:
                 # Delay 401 slightly to prevent revoked/stale worker hot loops

@@ -52,12 +52,11 @@ class RigpodClient:
                 code=err.get("code") or "api_error",
                 details=err.get("details") or {},
             )
+        if resp.status_code == 422:
+            # A service older than this client includes the rejected values in `detail`.
+            raise RigpodError("Invalid input", status_code=422, code="validation_error")
         detail = body.get("detail") if isinstance(body, dict) else body
-        raise RigpodError(
-            str(detail),
-            status_code=resp.status_code,
-            code="validation_error" if resp.status_code == 422 else "api_error",
-        )
+        raise RigpodError(str(detail), status_code=resp.status_code, code="api_error")
 
     async def request_async(
         self,

@@ -8,6 +8,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from rigpod.validation import InputError
+
 POD_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 SECRET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 PORT_SPEC_RE = re.compile(r"^(\d{1,5})(?:/(http|https|tcp|udp))?$")
@@ -43,10 +45,10 @@ SSH_KEY_PREFIXES = (
 def _validate_env_dict(v: dict[str, str]) -> dict[str, str]:
     for k in v:
         if not k or "=" in k or "\x00" in k:
-            raise ValueError(f"Invalid environment variable key: {k!r}")
+            raise InputError("Environment variable names must be non-empty and contain no '='")
         if k.upper() in FORBIDDEN_ENV_KEYS:
-            raise ValueError(
-                f"Environment variable {k!r} is managed by rigpod and cannot be set by callers"
+            raise InputError(
+                f"Environment variable {k.upper()} is managed by rigpod and cannot be set by callers"
             )
     return v
 
@@ -55,8 +57,8 @@ def _validate_worker_env_dict(v: dict[str, str]) -> dict[str, str]:
     _validate_env_dict(v)
     for k in v:
         if k.upper() in RESERVED_WORKER_ENV_KEYS:
-            raise ValueError(
-                f"Environment variable {k!r} is reserved for rigpod serverless worker control and cannot be set"
+            raise InputError(
+                f"Environment variable {k.upper()} is reserved for rigpod serverless worker control and cannot be set"
             )
     return v
 
@@ -69,7 +71,7 @@ def _validate_http_path(v: str) -> str:
         or "://" in cleaned
         or any(ch.isspace() or ch == "\x00" for ch in cleaned)
     ):
-        raise ValueError(f"HTTP path {v!r} must be a clean relative path starting with '/'")
+        raise InputError("HTTP path must be a clean relative path starting with '/'")
     return cleaned
 
 
@@ -77,12 +79,12 @@ def _validate_ports_list(v: list[str]) -> list[str]:
     for spec in v:
         m = PORT_SPEC_RE.match(spec.strip())
         if not m:
-            raise ValueError(
-                f"Invalid port spec {spec!r}; expected '<port>' or '<port>/<http|https|tcp|udp>'"
+            raise InputError(
+                "Invalid port spec; expected '<port>' or '<port>/<http|https|tcp|udp>'"
             )
         port_num = int(m.group(1))
         if not (1 <= port_num <= 65535):
-            raise ValueError(f"Port number out of range: {port_num}")
+            raise InputError("Port numbers must be between 1 and 65535")
     return [s.strip() for s in v]
 
 
@@ -93,14 +95,14 @@ def _validate_ssh_public_key(v: str | None) -> str | None:
     if not cleaned:
         return None
     if "\n" in cleaned or "\r" in cleaned or "\x00" in cleaned:
-        raise ValueError("sshPublicKey must be a single OpenSSH public key line")
+        raise InputError("sshPublicKey must be a single OpenSSH public key line")
     if not cleaned.startswith(SSH_KEY_PREFIXES):
-        raise ValueError(
+        raise InputError(
             "sshPublicKey must start with a standard OpenSSH key type (e.g. ssh-ed25519, ssh-rsa, ecdsa-sha2-*)"
         )
     parts = cleaned.split()
     if len(parts) < 2 or len(parts[1]) < 16:
-        raise ValueError("sshPublicKey is malformed")
+        raise InputError("sshPublicKey is malformed")
     return cleaned
 
 
@@ -152,6 +154,14 @@ class PodAccessInfo(BaseModel):
     jupyterNote: str | None = None
 
 
+class JupyterUrlResponse(BaseModel):
+    """Sign-in link containing the access token. Only returned when explicitly requested."""
+
+    podId: str
+    jupyterUrl: str
+    jupyterTunnelCommand: str | None = None
+
+
 class VolumeMountSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -164,9 +174,9 @@ class VolumeMountSpec(BaseModel):
     def _validate_mount_path(cls, v: str) -> str:
         norm = v.rstrip("/") or "/"
         if not norm.startswith("/") or "\x00" in norm or ".." in norm.split("/"):
-            raise ValueError("mountPath must be a clean absolute path without '..'")
+            raise InputError("mountPath must be a clean absolute path without '..'")
         if norm in FORBIDDEN_MOUNT_PATHS:
-            raise ValueError(f"mountPath {norm!r} is reserved and cannot be used for a shared volume")
+            raise InputError(f"mountPath {norm!r} is reserved and cannot be used for a shared volume")
         return norm
 
 
@@ -251,14 +261,14 @@ class CreatePodRequest(BaseModel):
     @model_validator(mode="after")
     def _require_image_or_template(self) -> CreatePodRequest:
         if not self.image and not self.templateId:
-            raise ValueError("Either `image` or `templateId` must be provided")
+            raise InputError("Either `image` or `templateId` must be provided")
         return self
 
     @field_validator("name")
     @classmethod
     def _validate_name(cls, v: str) -> str:
         if not POD_NAME_RE.match(v):
-            raise ValueError(
+            raise InputError(
                 "name must start with alphanumeric and contain only [a-zA-Z0-9._-] (max 64 chars)"
             )
         return v
@@ -277,14 +287,14 @@ class CreatePodRequest(BaseModel):
     @classmethod
     def _validate_workdir(cls, v: str | None) -> str | None:
         if v is not None and (not v.startswith("/") or "\x00" in v):
-            raise ValueError("workdir must be an absolute path inside the container")
+            raise InputError("workdir must be an absolute path inside the container")
         return v
 
     @field_validator("command")
     @classmethod
     def _validate_command(cls, v: list[str] | None) -> list[str] | None:
         if v is not None and len(v) == 0:
-            raise ValueError("command must be null or a non-empty argv array")
+            raise InputError("command must be null or a non-empty argv array")
         return v
 
     @field_validator("sshPublicKey")
@@ -324,7 +334,7 @@ class UpdatePodRequest(BaseModel):
     @classmethod
     def _validate_name(cls, v: str | None) -> str | None:
         if v is not None and not POD_NAME_RE.match(v):
-            raise ValueError(
+            raise InputError(
                 "name must start with alphanumeric and contain only [a-zA-Z0-9._-] (max 64 chars)"
             )
         return v
@@ -343,7 +353,7 @@ class UpdatePodRequest(BaseModel):
     @classmethod
     def _validate_workdir(cls, v: str | None) -> str | None:
         if v is not None and (not v.startswith("/") or "\x00" in v):
-            raise ValueError("workdir must be an absolute path inside the container")
+            raise InputError("workdir must be an absolute path inside the container")
         return v
 
     @field_validator("sshPublicKey")
@@ -440,7 +450,7 @@ class ExecPodRequest(BaseModel):
     @classmethod
     def _validate_workdir(cls, v: str | None) -> str | None:
         if v is not None and (not v.startswith("/") or "\x00" in v):
-            raise ValueError("workdir must be an absolute path")
+            raise InputError("workdir must be an absolute path")
         return v
 
 
@@ -477,7 +487,7 @@ class StartProcessRequest(BaseModel):
     @classmethod
     def _validate_workdir(cls, v: str | None) -> str | None:
         if v is not None and (not v.startswith("/") or "\x00" in v):
-            raise ValueError("workdir must be an absolute path")
+            raise InputError("workdir must be an absolute path")
         return v
 
 
@@ -535,7 +545,7 @@ class CreateTemplateRequest(BaseModel):
     @classmethod
     def _validate_name(cls, v: str) -> str:
         if not POD_NAME_RE.match(v):
-            raise ValueError("Template name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+            raise InputError("Template name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
         return v
 
     @field_validator("env")
@@ -552,7 +562,7 @@ class CreateTemplateRequest(BaseModel):
     @classmethod
     def _validate_workdir(cls, v: str) -> str:
         if not v.startswith("/") or "\x00" in v:
-            raise ValueError("workdir must be an absolute path")
+            raise InputError("workdir must be an absolute path")
         return v
 
 
@@ -590,7 +600,7 @@ class CreateVolumeRequest(BaseModel):
     @classmethod
     def _validate_name(cls, v: str) -> str:
         if not POD_NAME_RE.match(v):
-            raise ValueError("Volume name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+            raise InputError("Volume name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
         return v
 
 
@@ -624,9 +634,9 @@ class CreateSecretRequest(BaseModel):
     @classmethod
     def _validate_name(cls, v: str) -> str:
         if not SECRET_NAME_RE.match(v):
-            raise ValueError("Secret name must be a valid env var name: [A-Za-z_][A-Za-z0-9_]*")
+            raise InputError("Secret name must be a valid env var name: [A-Za-z_][A-Za-z0-9_]*")
         if v.upper() in FORBIDDEN_ENV_KEYS:
-            raise ValueError(f"Secret name {v!r} is reserved by rigpod")
+            raise InputError(f"Secret name {v.upper()} is reserved by rigpod")
         return v
 
 
@@ -651,7 +661,7 @@ class CreateRegistryRequest(BaseModel):
     @classmethod
     def _validate_name(cls, v: str) -> str:
         if not POD_NAME_RE.match(v):
-            raise ValueError("Registry name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+            raise InputError("Registry name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
         return v
 
     @field_validator("server")
@@ -659,7 +669,7 @@ class CreateRegistryRequest(BaseModel):
     def _validate_server(cls, v: str) -> str:
         cleaned = v.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
         if not cleaned or " " in cleaned or "\x00" in cleaned:
-            raise ValueError(f"Invalid registry server: {v!r}")
+            raise InputError("server must be a registry hostname such as ghcr.io")
         return cleaned
 
 
@@ -781,16 +791,16 @@ class CreateEndpointRequest(BaseModel):
     @model_validator(mode="after")
     def _validate_endpoint(self) -> CreateEndpointRequest:
         if not self.image and not self.templateId:
-            raise ValueError("Either `image` or `templateId` must be provided")
+            raise InputError("Either `image` or `templateId` must be provided")
         if self.minWorkers > self.maxWorkers:
-            raise ValueError("minWorkers cannot exceed maxWorkers")
+            raise InputError("minWorkers cannot exceed maxWorkers")
         return self
 
     @field_validator("name")
     @classmethod
     def _validate_name(cls, v: str) -> str:
         if not POD_NAME_RE.match(v):
-            raise ValueError("Endpoint name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+            raise InputError("Endpoint name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
         return v
 
     @field_validator("env")
@@ -805,14 +815,16 @@ class CreateEndpointRequest(BaseModel):
             return None
         for s in v:
             if s.upper() in RESERVED_WORKER_ENV_KEYS:
-                raise ValueError(f"Secret name {s!r} conflicts with a reserved worker env variable")
+                raise InputError(
+                    f"Secret name {s.upper()} conflicts with a reserved worker env variable"
+                )
         return v
 
     @field_validator("workdir")
     @classmethod
     def _validate_workdir(cls, v: str | None) -> str | None:
         if v is not None and (not v.startswith("/") or "\x00" in v):
-            raise ValueError("workdir must be an absolute path")
+            raise InputError("workdir must be an absolute path")
         return v
 
     @field_validator("httpHealthPath", "httpInvokePath")
@@ -859,7 +871,7 @@ class UpdateEndpointRequest(BaseModel):
     @classmethod
     def _validate_name(cls, v: str | None) -> str | None:
         if v is not None and not POD_NAME_RE.match(v):
-            raise ValueError("Endpoint name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
+            raise InputError("Endpoint name must match [a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
         return v
 
     @field_validator("env")
@@ -874,7 +886,9 @@ class UpdateEndpointRequest(BaseModel):
             return None
         for s in v:
             if s.upper() in RESERVED_WORKER_ENV_KEYS:
-                raise ValueError(f"Secret name {s!r} conflicts with a reserved worker env variable")
+                raise InputError(
+                    f"Secret name {s.upper()} conflicts with a reserved worker env variable"
+                )
         return v
 
     @field_validator("httpHealthPath", "httpInvokePath")
