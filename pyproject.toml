@@ -5,13 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "rigpod"
 version = "0.1.0"
-description = "Run GPU pods on your own Linux machine via MCP and CLI, inspired by RunPod."
+description = "Run and manage GPU pods on your own Linux machine via MCP and CLI."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 authors = [{ name = "rigpod contributors" }]
 dependencies = [
     "click>=8.1.7",
+    "cryptography>=43.0.0",
     "docker>=7.1.0",
     "fastapi>=0.115.0",
     "httpx>=0.27.2",

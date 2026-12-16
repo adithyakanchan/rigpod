@@ -1,4 +1,4 @@
-"""MCP stdio server exposing rigpod's 13 Step-1 tools over the local Unix socket."""
+"""MCP stdio server exposing rigpod's 28 tools (pods, processes, GPU sharing/queue, templates, volumes, secrets, registries)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from rigpod import __version__
@@ -18,11 +19,17 @@ MCP_INSTRUCTIONS = """\
 rigpod manages GPU and CPU pods on a local Linux host via Docker.
 
 Recommended workflow:
-1. Call `get-capacity` first to check free GPUs, VRAM, external GPU processes, and free disk space.
-2. Call `create-pod` to start a pod (returns immediately in PROVISIONING state). Pass `keepAlive: true` for base images like `nvidia/cuda:*` or `pytorch/pytorch:*` whose default command exits immediately. Poll `get-pod` until `status` is `RUNNING` and `gpuHealthy` is `true`.
+1. Call `get-capacity` first to check free/shared GPUs, VRAM, external GPU processes, queued pods, and free disk space.
+2. Call `create-pod` (optionally referencing a saved `templateId`, shared `volumes`, `secretNames`, and `registryId`).
+   - Pass `keepAlive: true` for base images like `nvidia/cuda:*` or `pytorch/pytorch:*` whose default command exits immediately.
+   - Pass `gpuShared: true` only when intentionally sharing a GPU across multiple pods (VRAM is not hard-capped per pod).
+   - Pass `queueIfBusy: true` to enqueue the pod in FIFO order when the GPU is busy.
+   - Pass `autoStopAfterMinutes` to automatically stop idle/forgotten pods and release the GPU.
+   - Pass `enableSsh: true` / `enableJupyter: true` to expose SSH (port 22) or Jupyter (port 8888) on loopback with tunnel hints.
+   - Poll `get-pod` until `status` is `RUNNING` and `gpuHealthy` is `true`.
 3. Use `exec-pod` for short setup/inspection commands (argv array, no shell, max 25s).
-4. Use `start-process`, `get-process`, `list-processes`, and `stop-process` for long-running GPU training/inference jobs (they survive service restarts and can be stopped cleanly by process group).
-5. Save outputs in `/workspace`. Before calling `delete-pod` (which permanently deletes the container and `/workspace`), fetch any files you need. Use `stop-pod` to release the GPU while keeping the container disk and `/workspace`.
+4. Use `start-process`, `get-process`, `list-processes`, and `stop-process` for long-running GPU training/inference jobs (they survive service restarts and stop cleanly by process group).
+5. Save persistent data in `/workspace` (per-pod) or in a shared rigpod volume (`create-volume`). Fetch needed outputs before calling `delete-pod`, which permanently deletes the container and `/workspace` (shared volumes are preserved).
 """
 
 
@@ -58,11 +65,15 @@ def build_mcp_server(
             )
             return _format_result(data)
         except RigpodError as exc:
-            raise ValueError(f"[{exc.code}] {exc.message}") from exc
+            raise ToolError(f"[{exc.code}] {exc.message}") from exc
+
+    # ------------------------------------------------------------------
+    # Capacity & Pods
+    # ------------------------------------------------------------------
 
     @server.tool(
         name="get-capacity",
-        description="Inspect host CPU, RAM, disk space, NVIDIA GPUs (with VRAM usage, external processes, CDI support, and current pod allocations), and Docker status.",
+        description="Inspect host CPU, RAM, disk space, NVIDIA GPUs (with VRAM usage, external processes, CDI support, exclusive/shared allocations), queued pods, and Docker status.",
         annotations=ToolAnnotations(
             title="Get Host Capacity",
             read_only_hint=True,
@@ -77,10 +88,11 @@ def build_mcp_server(
     @server.tool(
         name="create-pod",
         description=(
-            "Create and provision a new pod. Returns immediately in PROVISIONING state; "
-            "poll `get-pod` for image pull progress and RUNNING status. Pass `keepAlive: true` "
-            "for interactive/training pods whose image would otherwise exit immediately. "
-            "Pass `gpuCount: 0` for a CPU-only pod. Environment values are redacted in responses."
+            "Create and provision a new pod (or enqueue it when `queueIfBusy: true` and GPUs are busy). "
+            "Provide `image` and/or a saved `templateId`. Supports `gpuShared`, `autoStopAfterMinutes`, "
+            "`enableSsh`, `enableJupyter`, shared `volumes` (`[{volumeId, mountPath, readOnly}]`), "
+            "`secretNames`, and `registryId`. Returns immediately in PROVISIONING or QUEUED state; "
+            "poll `get-pod` for progress and RUNNING status."
         ),
         annotations=ToolAnnotations(
             title="Create Pod",
@@ -92,47 +104,64 @@ def build_mcp_server(
     )
     async def create_pod(
         name: str,
-        image: str,
-        gpuCount: int = 1,
+        image: str | None = None,
+        templateId: str | None = None,
+        gpuCount: int | None = None,
         gpuIds: list[str] | None = None,
+        gpuShared: bool | None = None,
+        queueIfBusy: bool = False,
         command: list[str] | None = None,
-        keepAlive: bool = False,
+        keepAlive: bool | None = None,
         env: dict[str, str] | None = None,
         ports: list[str] | None = None,
         shmSizeMb: int | None = None,
         memoryLimitMb: int | None = None,
         cpuCount: float | None = None,
-        workdir: str = "/workspace",
+        workdir: str | None = None,
+        autoStopAfterMinutes: int | None = None,
+        enableSsh: bool | None = None,
+        sshPublicKey: str | None = None,
+        enableJupyter: bool | None = None,
+        volumes: list[dict[str, Any]] | None = None,
+        secretNames: list[str] | None = None,
+        registryId: str | None = None,
         requestKey: str | None = None,
     ) -> str:
         payload: dict[str, Any] = {
             "name": name,
-            "image": image,
-            "gpuCount": gpuCount,
-            "keepAlive": keepAlive,
-            "workdir": workdir,
+            "queueIfBusy": queueIfBusy,
         }
-        if gpuIds is not None:
-            payload["gpuIds"] = gpuIds
-        if command is not None:
-            payload["command"] = command
-        if env is not None:
-            payload["env"] = env
-        if ports is not None:
-            payload["ports"] = ports
-        if shmSizeMb is not None:
-            payload["shmSizeMb"] = shmSizeMb
-        if memoryLimitMb is not None:
-            payload["memoryLimitMb"] = memoryLimitMb
-        if cpuCount is not None:
-            payload["cpuCount"] = cpuCount
-        if requestKey is not None:
-            payload["requestKey"] = requestKey
+        optional_fields = {
+            "image": image,
+            "templateId": templateId,
+            "gpuCount": gpuCount,
+            "gpuIds": gpuIds,
+            "gpuShared": gpuShared,
+            "command": command,
+            "keepAlive": keepAlive,
+            "env": env,
+            "ports": ports,
+            "shmSizeMb": shmSizeMb,
+            "memoryLimitMb": memoryLimitMb,
+            "cpuCount": cpuCount,
+            "workdir": workdir,
+            "autoStopAfterMinutes": autoStopAfterMinutes,
+            "enableSsh": enableSsh,
+            "sshPublicKey": sshPublicKey,
+            "enableJupyter": enableJupyter,
+            "volumes": volumes,
+            "secretNames": secretNames,
+            "registryId": registryId,
+            "requestKey": requestKey,
+        }
+        for k, v in optional_fields.items():
+            if v is not None:
+                payload[k] = v
         return await _call("POST", "/v1/pods", json_body=payload)
 
     @server.tool(
         name="list-pods",
-        description="List all rigpod pods, optionally filtered by status (PROVISIONING, STARTING, RUNNING, EXITED, ERROR). Environment values are redacted.",
+        description="List all rigpod pods, optionally filtered by status (QUEUED, PROVISIONING, STARTING, RUNNING, EXITED, ERROR). Environment values are redacted.",
         annotations=ToolAnnotations(
             title="List Pods",
             read_only_hint=True,
@@ -147,7 +176,7 @@ def build_mcp_server(
 
     @server.tool(
         name="get-pod",
-        description="Get full status, image pull progress, GPU health, port mappings (with SSH tunnel hints), and workspace details for a pod.",
+        description="Get full status, queue position, image pull progress, GPU health, auto-stop deadline, port mappings, SSH/Jupyter access info, and workspace details for a pod.",
         annotations=ToolAnnotations(
             title="Get Pod",
             read_only_hint=True,
@@ -161,11 +190,84 @@ def build_mcp_server(
         return await _call("GET", f"/v1/pods/{podId}", params=params)
 
     @server.tool(
+        name="update-pod",
+        description=(
+            "Update a pod's configuration. Live fields (`name`, `autoStopAfterMinutes`, `clearAutoStop`) apply immediately. "
+            "Container-spec changes (`image`, `env`, `ports`, `gpuCount`, `gpuShared`, `volumes`, `secretNames`, etc.) "
+            "require `recreate: true` (loses container-disk changes while preserving `/workspace` and shared volumes)."
+        ),
+        annotations=ToolAnnotations(
+            title="Update Pod",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )
+    async def update_pod(
+        podId: str,
+        name: str | None = None,
+        image: str | None = None,
+        gpuCount: int | None = None,
+        gpuIds: list[str] | None = None,
+        gpuShared: bool | None = None,
+        command: list[str] | None = None,
+        keepAlive: bool | None = None,
+        env: dict[str, str] | None = None,
+        ports: list[str] | None = None,
+        shmSizeMb: int | None = None,
+        memoryLimitMb: int | None = None,
+        cpuCount: float | None = None,
+        workdir: str | None = None,
+        autoStopAfterMinutes: int | None = None,
+        clearAutoStop: bool = False,
+        enableSsh: bool | None = None,
+        sshPublicKey: str | None = None,
+        enableJupyter: bool | None = None,
+        volumes: list[dict[str, Any]] | None = None,
+        secretNames: list[str] | None = None,
+        registryId: str | None = None,
+        recreate: bool = False,
+        startAfterUpdate: bool = True,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "clearAutoStop": clearAutoStop,
+            "recreate": recreate,
+            "startAfterUpdate": startAfterUpdate,
+        }
+        optional_fields = {
+            "name": name,
+            "image": image,
+            "gpuCount": gpuCount,
+            "gpuIds": gpuIds,
+            "gpuShared": gpuShared,
+            "command": command,
+            "keepAlive": keepAlive,
+            "env": env,
+            "ports": ports,
+            "shmSizeMb": shmSizeMb,
+            "memoryLimitMb": memoryLimitMb,
+            "cpuCount": cpuCount,
+            "workdir": workdir,
+            "autoStopAfterMinutes": autoStopAfterMinutes,
+            "enableSsh": enableSsh,
+            "sshPublicKey": sshPublicKey,
+            "enableJupyter": enableJupyter,
+            "volumes": volumes,
+            "secretNames": secretNames,
+            "registryId": registryId,
+        }
+        for k, v in optional_fields.items():
+            if v is not None:
+                payload[k] = v
+        return await _call("PATCH", f"/v1/pods/{podId}", json_body=payload)
+
+    @server.tool(
         name="start-pod",
         description=(
-            "Start a stopped pod, reacquiring its GPU(s). Refuses if container recreation is "
-            "needed (which loses container-disk changes while preserving /workspace) unless "
-            "`recreateIfMissing: true` is passed."
+            "Start a stopped pod, reacquiring its GPU(s) (or enqueuing with `queueIfBusy: true`). "
+            "Refuses if container recreation is needed (which loses container-disk changes while preserving /workspace) "
+            "unless `recreateIfMissing: true` is passed."
         ),
         annotations=ToolAnnotations(
             title="Start Pod",
@@ -178,16 +280,23 @@ def build_mcp_server(
     async def start_pod(
         podId: str,
         gpuIds: list[str] | None = None,
+        gpuShared: bool | None = None,
+        queueIfBusy: bool = False,
         recreateIfMissing: bool = False,
     ) -> str:
-        payload: dict[str, Any] = {"recreateIfMissing": recreateIfMissing}
+        payload: dict[str, Any] = {
+            "queueIfBusy": queueIfBusy,
+            "recreateIfMissing": recreateIfMissing,
+        }
         if gpuIds is not None:
             payload["gpuIds"] = gpuIds
+        if gpuShared is not None:
+            payload["gpuShared"] = gpuShared
         return await _call("POST", f"/v1/pods/{podId}/start", json_body=payload)
 
     @server.tool(
         name="stop-pod",
-        description="Stop a running pod, interrupting its running processes and releasing its GPU(s). Keeps the container disk and /workspace intact.",
+        description="Stop a running (or queued) pod, interrupting running processes and releasing its GPU(s). Keeps the container disk and /workspace intact, and promotes queued pods if GPUs free up.",
         annotations=ToolAnnotations(
             title="Stop Pod",
             read_only_hint=False,
@@ -205,7 +314,7 @@ def build_mcp_server(
 
     @server.tool(
         name="delete-pod",
-        description="Permanently delete a pod, its Docker container, and its /workspace directory, releasing any reserved GPUs. Fetch needed results first.",
+        description="Permanently delete a pod, its Docker container, and its private /workspace directory, releasing any reserved GPUs. Shared volumes are preserved. Fetch needed results first.",
         annotations=ToolAnnotations(
             title="Delete Pod",
             read_only_hint=False,
@@ -216,6 +325,10 @@ def build_mcp_server(
     )
     async def delete_pod(podId: str) -> str:
         return await _call("DELETE", f"/v1/pods/{podId}")
+
+    # ------------------------------------------------------------------
+    # Exec, Logs, and Detached Processes
+    # ------------------------------------------------------------------
 
     @server.tool(
         name="exec-pod",
@@ -359,6 +472,281 @@ def build_mcp_server(
             f"/v1/pods/{podId}/processes/{processId}/stop",
             json_body={"graceSeconds": graceSeconds},
         )
+
+    # ------------------------------------------------------------------
+    # Templates
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="create-template",
+        description="Save a reusable pod blueprint (image, GPU count/sharing, ports, env, secrets, SSH/Jupyter, auto-stop) that can be passed as `templateId` to `create-pod`.",
+        annotations=ToolAnnotations(
+            title="Create Template",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def create_template(
+        name: str,
+        image: str,
+        description: str | None = None,
+        gpuCount: int = 1,
+        gpuShared: bool = False,
+        command: list[str] | None = None,
+        keepAlive: bool = True,
+        env: dict[str, str] | None = None,
+        ports: list[str] | None = None,
+        shmSizeMb: int | None = None,
+        memoryLimitMb: int | None = None,
+        cpuCount: float | None = None,
+        workdir: str = "/workspace",
+        autoStopAfterMinutes: int | None = None,
+        enableSsh: bool = False,
+        enableJupyter: bool = False,
+        secretNames: list[str] | None = None,
+        registryId: str | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {
+            "name": name,
+            "image": image,
+            "gpuCount": gpuCount,
+            "gpuShared": gpuShared,
+            "keepAlive": keepAlive,
+            "workdir": workdir,
+            "enableSsh": enableSsh,
+            "enableJupyter": enableJupyter,
+        }
+        for k, v in {
+            "description": description,
+            "command": command,
+            "env": env,
+            "ports": ports,
+            "shmSizeMb": shmSizeMb,
+            "memoryLimitMb": memoryLimitMb,
+            "cpuCount": cpuCount,
+            "autoStopAfterMinutes": autoStopAfterMinutes,
+            "secretNames": secretNames,
+            "registryId": registryId,
+        }.items():
+            if v is not None:
+                payload[k] = v
+        return await _call("POST", "/v1/templates", json_body=payload)
+
+    @server.tool(
+        name="list-templates",
+        description="List all saved pod templates (environment values are redacted).",
+        annotations=ToolAnnotations(
+            title="List Templates",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def list_templates() -> str:
+        return await _call("GET", "/v1/templates")
+
+    @server.tool(
+        name="get-template",
+        description="Get details of a saved pod template by ID or name.",
+        annotations=ToolAnnotations(
+            title="Get Template",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def get_template(templateId: str) -> str:
+        return await _call("GET", f"/v1/templates/{templateId}")
+
+    @server.tool(
+        name="delete-template",
+        description="Delete a saved pod template by ID or name.",
+        annotations=ToolAnnotations(
+            title="Delete Template",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def delete_template(templateId: str) -> str:
+        return await _call("DELETE", f"/v1/templates/{templateId}")
+
+    # ------------------------------------------------------------------
+    # Shared Volumes
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="create-volume",
+        description="Create a named persistent shared volume inside rigpod's data root that can be mounted into one or more pods (e.g. datasets, model caches, checkpoints).",
+        annotations=ToolAnnotations(
+            title="Create Shared Volume",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def create_volume(name: str, description: str | None = None) -> str:
+        payload: dict[str, Any] = {"name": name}
+        if description is not None:
+            payload["description"] = description
+        return await _call("POST", "/v1/volumes", json_body=payload)
+
+    @server.tool(
+        name="list-volumes",
+        description="List all named rigpod shared volumes and which pods reference them.",
+        annotations=ToolAnnotations(
+            title="List Shared Volumes",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def list_volumes() -> str:
+        return await _call("GET", "/v1/volumes")
+
+    @server.tool(
+        name="get-volume",
+        description="Get details for a shared volume by ID or name, optionally computing disk usage.",
+        annotations=ToolAnnotations(
+            title="Get Shared Volume",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def get_volume(volumeId: str, includeSize: bool = False) -> str:
+        params = {"includeSize": "true"} if includeSize else None
+        return await _call("GET", f"/v1/volumes/{volumeId}", params=params)
+
+    @server.tool(
+        name="delete-volume",
+        description="Permanently delete a shared volume and its files. Refuses if any pod still references the volume.",
+        annotations=ToolAnnotations(
+            title="Delete Shared Volume",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def delete_volume(volumeId: str) -> str:
+        return await _call("DELETE", f"/v1/volumes/{volumeId}")
+
+    # ------------------------------------------------------------------
+    # Secrets
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="create-secret",
+        description="Create or update a named secret encrypted at rest. Attach secrets to pods via `secretNames`. Secret values are never returned in any read response.",
+        annotations=ToolAnnotations(
+            title="Create or Update Secret",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def create_secret(
+        name: str, value: str, description: str | None = None
+    ) -> str:
+        payload: dict[str, Any] = {"name": name, "value": value}
+        if description is not None:
+            payload["description"] = description
+        return await _call("POST", "/v1/secrets", json_body=payload)
+
+    @server.tool(
+        name="list-secrets",
+        description="List stored secret names and metadata (secret values are never returned).",
+        annotations=ToolAnnotations(
+            title="List Secrets",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def list_secrets() -> str:
+        return await _call("GET", "/v1/secrets")
+
+    @server.tool(
+        name="delete-secret",
+        description="Delete a stored secret by name.",
+        annotations=ToolAnnotations(
+            title="Delete Secret",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def delete_secret(name: str) -> str:
+        return await _call("DELETE", f"/v1/secrets/{name}")
+
+    # ------------------------------------------------------------------
+    # Private Container Registries
+    # ------------------------------------------------------------------
+
+    @server.tool(
+        name="create-registry",
+        description="Save private container registry credentials (encrypted at rest) for pulling private images without modifying host Docker config. Passwords are never returned.",
+        annotations=ToolAnnotations(
+            title="Create Registry Credential",
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def create_registry(
+        name: str, server: str, username: str, password: str
+    ) -> str:
+        return await _call(
+            "POST",
+            "/v1/registries",
+            json_body={
+                "name": name,
+                "server": server,
+                "username": username,
+                "password": password,
+            },
+        )
+
+    @server.tool(
+        name="list-registries",
+        description="List saved private container registries (passwords are never returned).",
+        annotations=ToolAnnotations(
+            title="List Registries",
+            read_only_hint=True,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    )
+    async def list_registries() -> str:
+        return await _call("GET", "/v1/registries")
+
+    @server.tool(
+        name="delete-registry",
+        description="Delete a saved private container registry credential by ID or name.",
+        annotations=ToolAnnotations(
+            title="Delete Registry Credential",
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+    )
+    async def delete_registry(registryId: str) -> str:
+        return await _call("DELETE", f"/v1/registries/{registryId}")
 
     return server
 

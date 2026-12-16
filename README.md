@@ -1,82 +1,160 @@
 # rigpod
 
-Use your own Linux GPU machine the way you would use a rented cloud GPU. An AI agent or a person creates a pod, runs a GPU job in it, watches progress, copies results out, and cleans up.
+Turn your own Linux GPU machine into a local cloud-style GPU pod host for AI agents and developers. Create isolated GPU or CPU pods, run long-lived training and inference jobs, monitor logs, share datasets via persistent volumes, copy artifacts out, and clean up—over MCP or CLI.
 
-Inspired by the official RunPod MCP server, with a local control plane backed by Docker Engine, NVIDIA Container Toolkit (CDI or legacy runtime), NVML, and SQLite.
+## Why rigpod?
+
+- **Local control plane, zero cloud lock-in**: Runs directly on your Linux machine using Docker Engine, NVIDIA Container Toolkit (CDI preferred, legacy runtime fallback), NVML, and SQLite.
+- **Built for AI agents and humans**: Ships with a 28-tool MCP stdio server (`rigpod mcp`), a full CLI (`rigpod`), a host diagnostics tool (`rigpod doctor`), and a standard `SKILL.md` workflow guide.
+- **Safe remote access over SSH**: `rigpod serve` listens **only** on a private `0600` Unix domain socket inside a `0700` directory—no exposed network port or bearer token required. Remote machines connect through `ssh -T <host> ~/.local/bin/rigpod mcp`.
+- **Reliable long GPU jobs**: `exec-pod` is capped at 25 seconds with full process-group cleanup on timeout; `start-process` launches detached process-group jobs that survive `rigpod serve` restarts and stop cleanly (`TERM` → grace → `KILL`) with `/proc/<pid>/stat` start-time verification.
+- **Full convenience layer**: Exclusive or opt-in shared GPU scheduling, FIFO GPU queue, timed auto-stop, live/recreate `update-pod`, optional SSH and Jupyter access, reusable templates, shared persistent volumes, encrypted secrets, and private container registry credentials.
 
 ## Architecture
 
 ```
 agent on another machine --stdio over SSH--> rigpod mcp --+
-agent on the GPU machine --stdio-----------> rigpod mcp --+--> Unix socket --> rigpod service
-person ------------------------------------> rigpod CLI --+                    |- SQLite + reconciler
-                                                                               |- NVML
-                                                                               '- Docker Engine API
+agent on the GPU machine --stdio-----------> rigpod mcp --+--> Unix socket (0600) --> rigpod serve
+person ------------------------------------> rigpod CLI --+                            |- SQLite WAL + reconciler
+                                                                                       |- FIFO queue + auto-stop
+                                                                                       |- NVML + CDI detection
+                                                                                       '- Docker Engine API
 ```
-
-- **No network port or token in v1**: `rigpod serve` listens only on a private Unix socket (`0600` inside a `0700` directory). Remote agents connect via `ssh <host> rigpod mcp`.
-- **Safe GPU management**: exclusive GPU reservations by UUID in SQLite, CDI (`nvidia.com/gpu=<UUID>`) preferred when available, CPU pods forced to `NVIDIA_VISIBLE_DEVICES=void`, post-start GPU health probe.
-- **Reliable long GPU jobs**: `exec-pod` is capped at 25 seconds with process-group cleanup on timeout; `start-process` launches detached process-group jobs that survive `rigpod serve` restarts and can be inspected or stopped (`TERM` → grace → `KILL`) with PID start-time verification.
 
 ## Requirements
 
-- Linux host with rootful Docker Engine (`docker` accessible to your user)
-- For GPU pods: NVIDIA driver + NVIDIA Container Toolkit (`nvidia-ctk`)
-- `uv` (or Python 3.12+)
+On the **Linux GPU host**:
+- Rootful Docker Engine (`docker` usable by your non-root user via the `docker` group)
+- For GPU pods: NVIDIA driver + [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (`nvidia-ctk`)
+- [`uv`](https://docs.astral.sh/uv/) (supplies Python 3.12 automatically) or Python 3.12+
+- OpenSSH server (`openssh-server`) if connecting from another machine
 
-### Linux support
+### Linux compatibility
 
 | Host | Status |
 |---|---|
 | Ubuntu 22.04 LTS, RTX 3090 24 GB, Docker 29, Driver 580 | Tested |
 | Ubuntu 24.04, Debian 12, Fedora, Arch, openSUSE (rootful Docker + NVIDIA) | Expected to work |
-| Rootless Docker, Podman, AMD ROCm | Planned (not in v1) |
+| Rootless Docker, Podman, AMD ROCm | Planned |
 
-Run `rigpod doctor` on your GPU host to verify Docker, NVIDIA driver, Container Toolkit, CDI, real GPU container access, disk space, SELinux, and systemd user lingering. `rigpod doctor` prints exact remediation commands for your distro and never runs `sudo`.
+---
 
-## Quick start (on your Linux GPU machine)
+## Step-by-Step Setup
+
+### 1. Install `rigpod` on the Linux GPU machine
 
 ```bash
-# Install with uv
-uv tool install --from . rigpod
-# Or run from checkout
-uv sync --python 3.12
+git clone https://github.com/adithyakanchan/rigpod.git
+cd rigpod
 
-# Verify host prerequisites
-rigpod doctor
-
-# Optional: configure data root (e.g. a larger SSD) in ~/.config/rigpod/config.toml
-mkdir -p ~/.config/rigpod
-cat > ~/.config/rigpod/config.toml <<'EOF'
-data_root = "/mnt/data/rigpod"
-ssh_host = "gpu"
-EOF
-
-# Start the service in the foreground or install as a systemd user service
-rigpod serve
-# Or:
-rigpod install-service
-systemctl --user enable --now rigpod
+# Install globally into ~/.local/bin/rigpod using Python 3.12 via uv
+uv tool install --python 3.12 --editable .
 ```
 
-## Connecting agents (MCP over SSH or local stdio)
+Make sure `~/.local/bin` is on your `PATH` (or invoke `~/.local/bin/rigpod` directly):
 
-`rigpod` does not edit your agent config files automatically. Add the snippet below for your client (replace `gpu` with your SSH host alias, or use `command: "rigpod", args: ["mcp"]` if running the agent directly on the GPU machine). If `uv tool install` placed `rigpod` in `~/.local/bin` and non-interactive SSH does not include it in `PATH`, use `~/.local/bin/rigpod` instead of `rigpod`.
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+rigpod --version
+```
+
+### 2. Verify host prerequisites with `rigpod doctor`
+
+```bash
+rigpod doctor
+```
+
+`rigpod doctor` checks Docker Engine, rootful mode, NVIDIA driver, NVIDIA Container Toolkit, CDI specs (`/var/run/cdi` or `/etc/cdi`), a real throwaway GPU container smoke test, disk space, SELinux, systemd user lingering, and the `rigpod` socket. It prints distro-specific fixes (`apt`, `dnf`, `pacman`, `zypper`) and **never runs `sudo`**.
+
+### 3. Configure `rigpod` (optional)
+
+Create `~/.config/rigpod/config.toml` on the GPU machine. All settings are optional; defaults work out of the box (`~/.local/share/rigpod` and `$XDG_RUNTIME_DIR/rigpod/rigpod.sock`).
+
+```toml
+# Store pod workspaces, shared volumes, encrypted master key, and SQLite DB on a large SSD
+data_root = "/mnt/data/rigpod"
+
+# SSH alias used to format copy-paste SSH tunnel / jump commands in `get-pod`
+ssh_host = "gpu"
+
+# Default bind address for published pod ports (keep 127.0.0.1 for local + SSH tunnel access)
+port_bind_address = "127.0.0.1"
+
+# Default /dev/shm size in MB (automatically capped at 50% of host RAM)
+default_shm_mb = 8192
+
+# Safety defaults
+default_pids_limit = 4096
+no_new_privileges = false
+min_free_disk_gb = 5.0
+reconcile_interval_seconds = 10.0
+
+# Optional: owner-only extra host mounts (read-only by default; never modifiable via MCP tools)
+# [[extra_mounts]]
+# host_path = "/srv/datasets"
+# container_path = "/datasets"
+# read_only = true
+```
+
+### 4. Start the `rigpod` service
+
+Run as a persistent systemd user service (recommended so it survives SSH disconnects and reboots):
+
+```bash
+rigpod install-service
+systemctl --user daemon-reload
+systemctl --user enable --now rigpod
+systemctl --user status rigpod
+```
+
+To keep user services running after logout and start automatically at boot, enable lingering once on the GPU machine:
+
+```bash
+sudo loginctl enable-linger "$USER"
+```
+
+*(Where systemd is absent, run `rigpod serve` in the foreground or under your own process supervisor.)*
+
+### 5. Set up passwordless SSH from your laptop/workstation (for remote agents)
+
+Add a host alias in `~/.ssh/config` on your laptop/Mac (using mDNS `.local` avoids DHCP IP changes on a home LAN):
+
+```sshconfig
+Host gpu
+    HostName <your-linux-host>.local
+    User <your-linux-user>
+    IdentityFile ~/.ssh/id_ed25519
+```
+
+Accept the host key once interactively so non-interactive MCP connections succeed:
+
+```bash
+ssh gpu '~/.local/bin/rigpod --version && ~/.local/bin/rigpod capacity'
+```
+
+---
+
+## Connecting AI Agents (MCP)
+
+`rigpod` never edits your agent configuration files automatically. Copy the snippet for your client below.
+
+- **Remote agent (Mac/laptop → Linux GPU host over SSH)**: use `ssh -T gpu ~/.local/bin/rigpod mcp` (replace `gpu` with your SSH host alias).
+- **Local agent (running directly on the Linux GPU host)**: use `command: "rigpod"` (or `~/.local/bin/rigpod`) and `args: ["mcp"]`.
 
 ### Claude Code
 
 ```bash
-claude mcp add --transport stdio rigpod -- ssh -T gpu rigpod mcp
+claude mcp add --transport stdio rigpod -- ssh -T gpu ~/.local/bin/rigpod mcp
 ```
 
-Or in `.mcp.json`:
+Or add to `.mcp.json`:
 
 ```json
 {
   "mcpServers": {
     "rigpod": {
       "command": "ssh",
-      "args": ["-T", "gpu", "rigpod", "mcp"]
+      "args": ["-T", "gpu", "~/.local/bin/rigpod", "mcp"]
     }
   }
 }
@@ -87,7 +165,7 @@ Or in `.mcp.json`:
 ```toml
 [mcp_servers.rigpod]
 command = "ssh"
-args = ["-T", "gpu", "rigpod", "mcp"]
+args = ["-T", "gpu", "~/.local/bin/rigpod", "mcp"]
 ```
 
 ### Gemini CLI (`~/.gemini/settings.json`)
@@ -97,7 +175,7 @@ args = ["-T", "gpu", "rigpod", "mcp"]
   "mcpServers": {
     "rigpod": {
       "command": "ssh",
-      "args": ["-T", "gpu", "rigpod", "mcp"]
+      "args": ["-T", "gpu", "~/.local/bin/rigpod", "mcp"]
     }
   }
 }
@@ -110,51 +188,110 @@ args = ["-T", "gpu", "rigpod", "mcp"]
   "mcpServers": {
     "rigpod": {
       "command": "ssh",
-      "args": ["-T", "gpu", "rigpod", "mcp"]
+      "args": ["-T", "gpu", "~/.local/bin/rigpod", "mcp"]
     }
   }
 }
 ```
 
-### Agent Skill (`SKILL.md`)
+### Installing the Agent Skill (`SKILL.md`)
 
-Copy `skill/rigpod/SKILL.md` into your agent's skill directory:
-- Claude Code: `~/.claude/skills/rigpod/SKILL.md`
-- Codex: `~/.codex/skills/rigpod/SKILL.md`
-- Gemini / Antigravity: `~/.gemini/skills/rigpod/SKILL.md`
+Copy [`skill/rigpod/SKILL.md`](skill/rigpod/SKILL.md) into your agent's skills directory so the agent follows best practices (checking capacity, using `keepAlive`, `start-process` for long jobs, fetching outputs before `delete-pod`):
 
-## Step 1 MCP Tools (13)
+| Client | Skill path |
+|---|---|
+| Claude Code | `~/.claude/skills/rigpod/SKILL.md` |
+| Codex | `~/.codex/skills/rigpod/SKILL.md` |
+| Gemini CLI / Antigravity | `~/.gemini/skills/rigpod/SKILL.md` |
 
-- **Capacity**: `get-capacity`
-- **Pods**: `create-pod`, `list-pods`, `get-pod`, `start-pod`, `stop-pod`, `delete-pod`
-- **Short commands & logs**: `exec-pod`, `stream-pod-logs`
-- **Long-running GPU jobs**: `start-process`, `list-processes`, `get-process`, `stop-process`
+Clients that don't load skills still receive concise workflow instructions automatically via the MCP server's `instructions` field.
 
-## CLI
+---
+
+## MCP Tool Reference (28 Tools)
+
+| Category | Tools |
+|---|---|
+| **Host capacity** | `get-capacity` |
+| **Pod lifecycle** | `create-pod`, `list-pods`, `get-pod`, `update-pod`, `start-pod`, `stop-pod`, `delete-pod` |
+| **Short commands & logs** | `exec-pod`, `stream-pod-logs` |
+| **Long-running GPU jobs** | `start-process`, `list-processes`, `get-process`, `stop-process` |
+| **Templates** | `create-template`, `list-templates`, `get-template`, `delete-template` |
+| **Shared volumes** | `create-volume`, `list-volumes`, `get-volume`, `delete-volume` |
+| **Secrets** | `create-secret`, `list-secrets`, `delete-secret` |
+| **Private registries** | `create-registry`, `list-registries`, `delete-registry` |
+
+---
+
+## CLI Quick Reference
 
 ```bash
+# Diagnostics & host status
 rigpod doctor
 rigpod capacity
+
+# Shared volumes, secrets, registries, and templates
+rigpod volumes create --name hf-cache --description "HuggingFace cache"
+rigpod secrets set HF_TOKEN                  # prompts securely (or --value-stdin)
+rigpod registries add --name ghcr --server ghcr.io --username myuser --password-stdin
+rigpod templates create --name pytorch25 \
+  --image pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime \
+  --gpu-count 1 --keep-alive --jupyter --auto-stop-minutes 120
+
+# Create a pod from a template with a shared volume and secret
+rigpod pods create --name train-run \
+  --template pytorch25 \
+  --volume hf-cache:/data:rw \
+  --secret HF_TOKEN \
+  --queue-if-busy
+
+# Or share a GPU explicitly across two pods
+rigpod pods create --name eval-pod \
+  --image pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime \
+  --gpu-count 1 --gpu-shared --keep-alive
+
+# Inspect, update, shell, and copy files
 rigpod pods list
-rigpod pods create --name train --image pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime --gpu-count 1 --keep-alive
-rigpod pods get <pod-id>
-rigpod exec <pod-id> -- nvidia-smi
-rigpod ps start <pod-id> -- python3 /workspace/train.py
-rigpod ps get <pod-id> <process-id>
-rigpod ps stop <pod-id> <process-id>
+rigpod pods get <pod-id> --workspace-size
+rigpod pods update <pod-id> --auto-stop-minutes 60
 rigpod shell <pod-id>
 rigpod cp <pod-id>:/workspace/model.pt ./model.pt
+
+# Short commands (<= 25s) & long-running GPU jobs
+rigpod exec <pod-id> -- nvidia-smi
+rigpod ps start <pod-id> --name train -- python3 /workspace/train.py
+rigpod ps list <pod-id>
+rigpod ps get <pod-id> <process-id> --tail 100
+rigpod ps stop <pod-id> <process-id>
+
+# Stop (releases GPU, keeps container disk & /workspace) or delete
 rigpod pods stop <pod-id>
+rigpod pods start <pod-id>
 rigpod pods delete <pod-id>
 ```
 
-## Security model
+---
 
-Anyone who can invoke `rigpod` effectively controls Docker containers on the GPU host, so the security boundary is the owner's OS/SSH login. Within that boundary:
+## Security Model
 
-- The service listens only on a `0600` Unix socket in a `0700` directory.
-- Pods are never privileged, get no host namespaces, cannot mount the Docker or rigpod socket, and reject caller-supplied devices/capabilities/sysctls/`NVIDIA_VISIBLE_DEVICES`.
-- Only each pod's private `/workspace` is mounted (owner-configured read-only/read-write extra mounts are allowed only in `config.toml`).
-- Job logs and exit codes live inside the container and are read strictly through Docker, never by opening host paths.
-- Environment values are redacted in all read responses.
-- Containers share the host kernel; `rigpod` is not a sandbox for hostile code.
+Anyone who can talk to `rigpod` controls Docker containers on the host, so the security boundary is your OS / SSH login. Within that boundary:
+
+- **Private Unix socket**: Mode `0600` inside a `0700` directory; no listening TCP port.
+- **No privileged containers**: Pods always run with `privileged=False`, `--init`, `restart_policy=no`, no host namespaces, no Docker/rigpod socket access, and reject caller-supplied devices, capabilities, sysctls, security options, or `NVIDIA_VISIBLE_DEVICES`.
+- **GPU isolation**: CPU pods (`gpuCount=0`) always receive `NVIDIA_VISIBLE_DEVICES=void`.
+- **Safe workspace & volume cleanup**: Root-owned files created by pods are measured and deleted inside a short-lived `--network none` helper container mounting only that directory, preventing symlink escapes onto the host.
+- **Container-only job files**: Job logs, PIDs, and exit codes live inside the container (`/tmp/.rigpod-jobs/<id>`) and are read strictly via `docker exec`, never by opening host paths.
+- **Encrypted secrets & registries**: Stored secrets and private registry passwords are encrypted at rest with Fernet using a `0600` master key (`<data_root>/.master.key`), never returned in API/MCP responses, and all environment values are redacted on read.
+- **Not a multi-tenant sandbox**: Containers share the host Linux kernel; do not run untrusted hostile code.
+
+## Development & Testing
+
+```bash
+uv sync --python 3.12 --extra dev
+uv run ruff check src tests
+uv run pytest -v
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

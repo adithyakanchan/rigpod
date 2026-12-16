@@ -19,6 +19,13 @@ class RuntimeInfo:
     selinux_enforcing: bool = False
 
 
+@dataclass(frozen=True)
+class VolumeBind:
+    host_path: str
+    container_path: str
+    read_only: bool = False
+
+
 @dataclass
 class ContainerSpec:
     pod_id: str
@@ -40,6 +47,7 @@ class ContainerSpec:
     env: dict[str, str]
     ports_spec: list[str]
     port_bind_address: str
+    shared_volumes: list[VolumeBind] = field(default_factory=list)
     extra_mounts: list[ExtraMount] = field(default_factory=list)
 
 
@@ -114,6 +122,7 @@ class ContainerRuntime(Protocol):
         self,
         image: str,
         on_progress: Callable[[PullProgress], None] | None = None,
+        auth_config: dict[str, str] | None = None,
     ) -> None: ...
 
     def create_and_start_container(self, spec: ContainerSpec) -> ContainerState: ...
@@ -198,6 +207,21 @@ class ContainerRuntime(Protocol):
         workspace_path: str,
         preferred_image: str | None = None,
     ) -> tuple[bool, int | None]: ...
+
+    def start_ssh_daemon(
+        self,
+        container_id: str,
+        *,
+        public_key: str,
+    ) -> tuple[bool, str]: ...
+
+    def start_jupyter_server(
+        self,
+        container_id: str,
+        *,
+        token: str,
+        workdir: str = "/workspace",
+    ) -> tuple[bool, str]: ...
 
     def iter_container_events(
         self, stop_event: threading.Event

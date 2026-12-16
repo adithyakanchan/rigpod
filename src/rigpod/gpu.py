@@ -205,7 +205,18 @@ class NvmlGpuProvider:
         return platform.node() or "localhost"
 
 
-def raw_gpu_to_info(raw: RawGpuInfo, allocated_pod_id: str | None) -> GpuInfo:
+def raw_gpu_to_info(
+    raw: RawGpuInfo,
+    allocations: list[tuple[str, bool]] | None = None,
+) -> GpuInfo:
+    entries = allocations or []
+    pod_ids = [pid for pid, _ in entries]
+    if not entries:
+        sharing_mode = "free"
+    elif any(not sh for _, sh in entries):
+        sharing_mode = "exclusive"
+    else:
+        sharing_mode = "shared"
     return GpuInfo(
         index=raw.index,
         uuid=raw.uuid,
@@ -215,7 +226,9 @@ def raw_gpu_to_info(raw: RawGpuInfo, allocated_pod_id: str | None) -> GpuInfo:
         memoryFreeMb=raw.memory_free_mb,
         utilizationPercent=raw.utilization_percent,
         temperatureC=raw.temperature_c,
-        allocatedPodId=allocated_pod_id,
+        allocatedPodId=pod_ids[0] if pod_ids else None,
+        allocatedPodIds=pod_ids,
+        sharingMode=sharing_mode,
         externalProcesses=raw.external_processes,
         cdiAvailable=raw.cdi_available,
     )

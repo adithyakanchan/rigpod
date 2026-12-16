@@ -135,6 +135,11 @@ class FakeRuntime:
         self.next_pid: int = 100
         self.created_specs: list[ContainerSpec] = []
         self.cleaned_workspaces: list[str] = []
+        self.pull_auth_configs: list[tuple[str, dict[str, str] | None]] = []
+        self.ssh_available: bool = True
+        self.jupyter_available: bool = True
+        self.ssh_calls: list[tuple[str, str]] = []
+        self.jupyter_calls: list[tuple[str, str]] = []
         self._lock = threading.RLock()
 
     def info(self) -> RuntimeInfo:
@@ -153,7 +158,9 @@ class FakeRuntime:
         self,
         image: str,
         on_progress: Callable[[PullProgress], None] | None = None,
+        auth_config: dict[str, str] | None = None,
     ) -> None:
+        self.pull_auth_configs.append((image, auth_config))
         if on_progress:
             on_progress(
                 PullProgress(
@@ -472,6 +479,22 @@ class FakeRuntime:
         ws.rmdir()
         self.cleaned_workspaces.append(workspace_path)
         return True, size
+
+    def start_ssh_daemon(
+        self, container_id: str, *, public_key: str
+    ) -> tuple[bool, str]:
+        self.ssh_calls.append((container_id, public_key))
+        if not self.ssh_available:
+            return False, "sshd not installed in fake image"
+        return True, "sshd started on port 22"
+
+    def start_jupyter_server(
+        self, container_id: str, *, token: str, workdir: str = "/workspace"
+    ) -> tuple[bool, str]:
+        self.jupyter_calls.append((container_id, token))
+        if not self.jupyter_available:
+            return False, "jupyter not installed in fake image"
+        return True, "Jupyter lab started on port 8888"
 
     def iter_container_events(
         self, stop_event: threading.Event

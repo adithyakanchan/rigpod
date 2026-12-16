@@ -1,6 +1,6 @@
 ---
 name: rigpod
-description: Run GPU pods and training/inference jobs on your local Linux GPU machine via rigpod MCP tools or CLI. Use when creating GPU pods, checking GPU capacity, running PyTorch/CUDA workloads, monitoring long GPU processes, fetching results, or cleaning up pods.
+description: Run GPU pods and training/inference jobs on your local Linux GPU machine via rigpod MCP tools or CLI. Use when creating GPU pods, checking GPU capacity, sharing or queuing GPUs, managing templates/volumes/secrets/registries, running PyTorch/CUDA workloads, monitoring long GPU processes, fetching results, or cleaning up pods.
 ---
 
 # rigpod Workflow Skill
@@ -10,36 +10,34 @@ description: Run GPU pods and training/inference jobs on your local Linux GPU ma
 ## Standard Workflow
 
 1. **Check capacity first (`get-capacity`)**
-   - Confirm free GPU count, VRAM, external GPU usage, and free disk space before creating a pod.
-   - If another process is using VRAM on the GPU, check whether enough free VRAM remains for the job.
+   - Confirm free/shared GPU count, VRAM, external GPU usage, queued pods, and free disk space before creating a pod.
+   - Check `list-templates` and `list-volumes` if reusable templates or dataset/model volumes already exist.
 
 2. **Create a pod (`create-pod`)**
    - Always pass `keepAlive: true` for interactive/development/training pods whose image default command would exit immediately (such as `nvidia/cuda:*` or `pytorch/pytorch:*` base images).
-   - Pass a `requestKey` when retrying a pod creation so retries don't allocate duplicate pods.
+   - Use `templateId` to launch from a saved template; any explicitly provided field overrides the template.
    - Use `gpuCount: 0` for CPU-only pods (rigpod isolates them from GPUs automatically).
-   - `create-pod` returns immediately in `PROVISIONING` state. Poll `get-pod` until `status` is `RUNNING` (or `ERROR`), watching `pullProgress` during image pulls.
-   - Verify `gpuHealthy: true` on GPU pods before launching training.
+   - Use `gpuShared: true` only when intentionally co-locating multiple pods on one GPU (VRAM is not hard-capped per pod).
+   - Use `queueIfBusy: true` to queue the pod in FIFO order if the GPU is currently busy; it starts automatically as soon as capacity frees up.
+   - Set `autoStopAfterMinutes` on exploratory or training pods so forgotten pods release the GPU automatically.
+   - Attach persistent datasets or HuggingFace/model caches with `volumes: [{"volumeId": "...", "mountPath": "/data", "readOnly": false}]`.
+   - Inject stored credentials cleanly with `secretNames: ["HF_TOKEN", "WANDB_API_KEY"]` instead of hardcoding tokens in commands.
+   - Use `enableSsh: true` and/or `enableJupyter: true` when interactive SSH or JupyterLab access is needed; check `accessInfo` in `get-pod` for the SSH jump command or Jupyter URL + tunnel.
+   - Pass a `requestKey` when retrying creation so retries never allocate duplicate pods.
+   - `create-pod` returns immediately in `PROVISIONING` or `QUEUED` state. Poll `get-pod` until `status` is `RUNNING` and `gpuHealthy` is `true`.
 
 3. **Run short setup commands (`exec-pod`)**
-   - `exec-pod` takes an `argv` array (e.g. `["python3", "-c", "import torch; print(torch.cuda.is_available())"]` or `["sh", "-c", "..."]`) and is strictly capped at 25 seconds.
-   - Use `exec-pod` for environment checks, installing small packages, writing scripts into `/workspace`, or inspecting outputs.
-   - Never run multi-minute training or large downloads inside `exec-pod` — it will time out and kill the process group.
+   - `exec-pod` takes an `argv` array (no shell interpolation) and is strictly capped at 25 seconds.
+   - Never run multi-minute training or large downloads inside `exec-pod` — it will time out and kill the entire process group.
 
 4. **Run long GPU jobs (`start-process`, `get-process`, `list-processes`, `stop-process`)**
    - Use `start-process` for training, evaluation, large downloads, or inference servers.
-   - Pass an explicit `argv` array, e.g. `["python3", "/workspace/train.py"]`, and a descriptive `name`.
-   - Write checkpoints, metrics, and final artifacts into `/workspace` so they persist across `stop-pod` and can be copied out.
-   - Monitor progress with `get-process` (returns live status `RUNNING`/`COMPLETED`/`FAILED`/`STOPPED`/`INTERRUPTED`, `exitCode`, and bounded `outputTail`).
-   - Stop a runaway or finished server job with `stop-process` (sends `TERM` to the whole process group, then `KILL` after `graceSeconds`).
+   - Jobs survive `rigpod serve` restarts. Write checkpoints and artifacts into `/workspace` (per-pod) or a mounted shared volume.
+   - Monitor progress with `get-process` (`RUNNING`, `COMPLETED`, `FAILED`, `STOPPED`, `INTERRUPTED`, `exitCode`, bounded `outputTail`).
+   - Stop jobs cleanly with `stop-process` (`TERM` → grace → `KILL` across the whole process group).
 
-5. **Fetch results and clean up**
-   - Before deleting a pod, fetch any needed files from `/workspace` (via `exec-pod` for small text/JSON outputs or `rigpod cp <pod>:/workspace/... <local>` / `scp` for binary artifacts).
-   - `stop-pod` releases the GPU while keeping the container disk and `/workspace` intact (restart later with `start-pod`).
-   - `delete-pod` permanently removes the container AND deletes `/workspace`. Always confirm results are saved before calling `delete-pod`.
-
-## Troubleshooting
-
-- **`PROVISIONING` stuck or `ERROR`**: check `get-pod` `pullProgress` and `error`.
-- **`gpuHealthy: false`**: check `gpuHealthDetail` in `get-pod` and run `rigpod doctor` on the GPU host.
-- **409 Conflict on `create-pod` or `start-pod`**: another pod holds the GPU. Run `list-pods` and stop or delete unused pods.
-- **Container deleted externally**: `start-pod` refuses to recreate silently because container disk changes are lost (`/workspace` is still intact). Pass `recreateIfMissing: true` only when that is acceptable.
+5. **Update, fetch results, and clean up**
+   - Use `update-pod` to rename a pod or adjust/clear `autoStopAfterMinutes` live. Container-spec changes (`image`, `env`, `ports`, `volumes`, `gpuCount`) require `recreate: true` (preserves `/workspace` and shared volumes; resets container disk).
+   - Before deleting a pod, fetch any needed files from `/workspace` (via `exec-pod` for small text/JSON or `rigpod cp <pod>:/workspace/... <local>` for binary checkpoints).
+   - `stop-pod` releases the GPU (and promotes queued pods) while keeping the container disk and `/workspace` intact.
+   - `delete-pod` permanently removes the container AND `/workspace` (shared volumes are NOT deleted). Always confirm results are saved first.

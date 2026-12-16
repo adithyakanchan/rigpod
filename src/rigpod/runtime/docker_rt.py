@@ -303,6 +303,7 @@ class DockerRuntime:
         self,
         image: str,
         on_progress: Callable[[PullProgress], None] | None = None,
+        auth_config: dict[str, str] | None = None,
     ) -> None:
         client = self._get_client()
         layer_totals: dict[str, int] = {}
@@ -335,7 +336,10 @@ class DockerRuntime:
 
         emit("pulling", f"Pulling {image}", force=True)
         try:
-            stream = client.api.pull(image, stream=True, decode=True)
+            pull_kwargs: dict[str, Any] = {"stream": True, "decode": True}
+            if auth_config:
+                pull_kwargs["auth_config"] = auth_config
+            stream = client.api.pull(image, **pull_kwargs)
             for chunk in stream:
                 if "error" in chunk:
                     raise RigpodError(
@@ -389,12 +393,19 @@ class DockerRuntime:
         if not spec.gpu_uuids:
             env["NVIDIA_VISIBLE_DEVICES"] = "void"
 
-        # Mounts: ONLY pod workspace (+ optional owner-configured extra_mounts)
+        # Mounts: pod workspace (:Z private) + rigpod shared volumes (:z shared) + owner extra_mounts
         selinux = is_selinux_enforcing()
         ws_mode = "rw,Z" if selinux else "rw"
         volumes: dict[str, dict[str, str]] = {
             str(ws_path): {"bind": "/workspace", "mode": ws_mode}
         }
+        for svol in spec.shared_volumes:
+            sv_path = Path(svol.host_path)
+            sv_path.mkdir(parents=True, exist_ok=True)
+            os.chmod(sv_path, 0o777)
+            base_mode = "ro" if svol.read_only else "rw"
+            sv_mode = f"{base_mode},z" if selinux else base_mode
+            volumes[str(sv_path)] = {"bind": svol.container_path, "mode": sv_mode}
         for extra in spec.extra_mounts:
             volumes[extra.host_path] = {
                 "bind": extra.container_path,
@@ -1076,6 +1087,106 @@ class DockerRuntime:
                     status_code=500,
                     code="workspace_cleanup_failed",
                 ) from exc
+
+    def start_ssh_daemon(
+        self,
+        container_id: str,
+        *,
+        public_key: str,
+    ) -> tuple[bool, str]:
+        setup_script = r"""
+pubkey="$1"
+sshd_bin=$(command -v sshd 2>/dev/null || true)
+if [ -z "$sshd_bin" ] && [ -x /usr/sbin/sshd ]; then
+  sshd_bin=/usr/sbin/sshd
+fi
+if [ -z "$sshd_bin" ]; then
+  echo "NO_SSHD"
+  exit 127
+fi
+mkdir -p /run/sshd /root/.ssh
+chmod 700 /root/.ssh
+printf '%s\n' "$pubkey" > /root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys
+if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
+  ssh-keygen -A >/dev/null 2>&1 || true
+fi
+echo "READY:$sshd_bin"
+"""
+        rc, out_b = self._raw_exec(
+            container_id,
+            ["sh", "-c", setup_script, "rigpod-ssh-setup", public_key],
+            workdir="/",
+        )
+        out = out_b.decode("utf-8", errors="replace").strip()
+        if rc != 0 or "READY:" not in out:
+            if "NO_SSHD" in out or rc == 127:
+                return (
+                    False,
+                    "enableSsh requested but `sshd` is not installed in this image; use `rigpod shell` or an image with openssh-server.",
+                )
+            return False, f"Failed configuring sshd: {out}"
+
+        sshd_bin = out.split("READY:", 1)[1].splitlines()[0].strip()
+        self._raw_exec(
+            container_id,
+            [
+                sshd_bin,
+                "-D",
+                "-e",
+                "-o",
+                "PermitRootLogin=prohibit-password",
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "PubkeyAuthentication=yes",
+            ],
+            workdir="/",
+            detach=True,
+        )
+        return True, "sshd started on container port 22 (key-only auth)"
+
+    def start_jupyter_server(
+        self,
+        container_id: str,
+        *,
+        token: str,
+        workdir: str = "/workspace",
+    ) -> tuple[bool, str]:
+        check_script = r"""
+if command -v jupyter >/dev/null 2>&1; then
+  if jupyter lab --version >/dev/null 2>&1; then
+    echo "LAB"
+    exit 0
+  elif jupyter notebook --version >/dev/null 2>&1; then
+    echo "NOTEBOOK"
+    exit 0
+  fi
+fi
+echo "NO_JUPYTER"
+exit 127
+"""
+        rc, out_b = self._raw_exec(container_id, ["sh", "-c", check_script], workdir="/")
+        mode = out_b.decode("utf-8", errors="replace").strip().splitlines()[-1] if out_b else ""
+        if rc != 0 or mode not in ("LAB", "NOTEBOOK"):
+            return (
+                False,
+                "enableJupyter requested but `jupyter` is not installed in this image; install jupyterlab or use a Jupyter-enabled image.",
+            )
+
+        subcmd = "lab" if mode == "LAB" else "notebook"
+        cmd = [
+            "jupyter",
+            subcmd,
+            "--ip=0.0.0.0",
+            "--port=8888",
+            "--no-browser",
+            "--allow-root",
+            f"--ServerApp.token={token}",
+            f"--ServerApp.root_dir={workdir}",
+        ]
+        self._raw_exec(container_id, cmd, workdir=workdir, detach=True)
+        return True, f"Jupyter {subcmd} started on container port 8888"
 
     def iter_container_events(
         self, stop_event: threading.Event

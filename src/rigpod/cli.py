@@ -38,6 +38,34 @@ def _handle_api_call(fn, *args, **kwargs) -> Any:
         sys.exit(1)
 
 
+def _parse_env_pairs(env_pairs: tuple[str, ...]) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for item in env_pairs:
+        if "=" not in item:
+            click.echo(f"Invalid --env {item!r}; expected KEY=VALUE", err=True)
+            sys.exit(2)
+        k, v = item.split("=", 1)
+        env[k] = v
+    return env
+
+
+def _parse_volume_specs(specs: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Parse `<volume-id-or-name>:<mount-path>[:ro|rw]`."""
+    out: list[dict[str, Any]] = []
+    for item in specs:
+        parts = item.split(":")
+        if len(parts) < 2 or len(parts) > 3:
+            click.echo(
+                f"Invalid --volume {item!r}; expected <volume>:<mount_path>[:ro|rw]",
+                err=True,
+            )
+            sys.exit(2)
+        vol_id, mpath = parts[0], parts[1]
+        ro = len(parts) == 3 and parts[2].lower() == "ro"
+        out.append({"volumeId": vol_id, "mountPath": mpath, "readOnly": ro})
+    return out
+
+
 @click.group()
 @click.version_option(version=__version__)
 @click.option(
@@ -70,7 +98,10 @@ def main(ctx: click.Context, config_path: Path | None, socket_path: Path | None)
 def serve(ctx: click.Context, log_level: str) -> None:
     """Run the rigpod control-plane service on its private Unix socket."""
     cfg: RigpodConfig = ctx.obj["config"]
-    click.echo(f"Starting rigpod {__version__} on unix://{cfg.socket_path} (data={cfg.data_root})", err=True)
+    click.echo(
+        f"Starting rigpod {__version__} on unix://{cfg.socket_path} (data={cfg.data_root})",
+        err=True,
+    )
     run_server(cfg, log_level=log_level)
 
 
@@ -140,17 +171,20 @@ WantedBy=default.target
 @click.option("--json", "as_json", is_flag=True, help="Output raw JSON")
 @click.pass_context
 def capacity(ctx: click.Context, as_json: bool) -> None:
-    """Show host CPU, RAM, GPU, and disk capacity."""
+    """Show host CPU, RAM, GPU, queue, and disk capacity."""
     client = _client_from_ctx(ctx)
     data = _handle_api_call(client.request_sync, "GET", "/v1/capacity")
     if as_json:
         _print_json(data)
         return
-    click.echo(f"Host: {data['hostname']}  CPUs: {data['cpuCount']}  RAM: {data['memoryAvailableMb']}/{data['memoryTotalMb']} MB free")
+    click.echo(
+        f"Host: {data['hostname']}  CPUs: {data['cpuCount']}  "
+        f"RAM: {data['memoryAvailableMb']}/{data['memoryTotalMb']} MB free"
+    )
     click.echo(
         f"Docker: {'ok ' + (data.get('dockerVersion') or '') if data['dockerAvailable'] else 'unavailable'}  "
         f"CDI: {'yes' if data['cdiAvailable'] else 'no'}  "
-        f"Pods: {data['activePodCount']} active / {data['totalPodCount']} total"
+        f"Pods: {data['activePodCount']} active, {data.get('queuedPodCount', 0)} queued / {data['totalPodCount']} total"
     )
     dd = data["dataDisk"]
     click.echo(f"Data disk ({dd['path']}): {dd['freeGb']} GB free / {dd['totalGb']} GB total")
@@ -163,7 +197,9 @@ def capacity(ctx: click.Context, as_json: bool) -> None:
     else:
         click.echo(f"GPUs ({data['freeGpuCount']}/{data['totalGpuCount']} free):")
         for g in gpus:
-            alloc = f"allocated={g['allocatedPodId']}" if g.get("allocatedPodId") else "free"
+            mode = g.get("sharingMode") or "free"
+            pids = g.get("allocatedPodIds") or []
+            alloc = f"{mode} ({', '.join(pids)})" if pids else "free"
             ext = f" ext_procs={len(g['externalProcesses'])}" if g.get("externalProcesses") else ""
             click.echo(
                 f"  [{g['index']}] {g['name']} ({g['uuid']}) "
@@ -171,9 +207,14 @@ def capacity(ctx: click.Context, as_json: bool) -> None:
             )
 
 
+# ------------------------------------------------------------------
+# Pods
+# ------------------------------------------------------------------
+
+
 @main.group()
 def pods() -> None:
-    """Manage pods (create, list, get, start, stop, delete)."""
+    """Manage pods (create, list, get, update, start, stop, delete)."""
 
 
 @pods.command("list")
@@ -193,23 +234,35 @@ def pods_list(ctx: click.Context, status: str | None, as_json: bool) -> None:
         return
     for p in data:
         gpus = len(p.get("assignedGpuIds") or [])
+        sh = "/shared" if p.get("gpuShared") else ""
+        q = f" q#{p['queuePosition']}" if p.get("queuePosition") else ""
         click.echo(
-            f"{p['podId']}  {p['name']:<20}  {p['status']:<12}  gpus={gpus}  image={p['image']}"
+            f"{p['podId']}  {p['name']:<20}  {p['status']:<12}{q}  gpus={gpus}{sh}  image={p['image']}"
         )
 
 
 @pods.command("create")
 @click.option("--name", required=True)
-@click.option("--image", required=True)
-@click.option("--gpu-count", default=1, show_default=True, type=int)
+@click.option("--image", default=None, help="Container image (optional if --template is used)")
+@click.option("--template", "template_id", default=None, help="Saved template ID or name")
+@click.option("--gpu-count", default=None, type=int)
 @click.option("--gpu-id", "gpu_ids", multiple=True, help="Explicit GPU UUID (repeatable)")
-@click.option("--keep-alive", is_flag=True, help="Keep pod alive if image default exits immediately")
+@click.option("--gpu-shared", is_flag=True, default=None, help="Allow sharing GPU with other shared pods")
+@click.option("--queue-if-busy", is_flag=True, help="Enqueue in FIFO queue if GPU is busy")
+@click.option("--keep-alive", is_flag=True, default=None, help="Keep pod alive if image exits immediately")
 @click.option("--env", "env_pairs", multiple=True, help="KEY=VALUE (repeatable)")
 @click.option("--port", "ports", multiple=True, help="Port spec e.g. 8888/http (repeatable)")
+@click.option("--volume", "volumes", multiple=True, help="<vol>:<mount_path>[:ro|rw] (repeatable)")
+@click.option("--secret", "secret_names", multiple=True, help="Attach stored secret name (repeatable)")
+@click.option("--registry", "registry_id", default=None, help="Private registry ID or name")
+@click.option("--ssh", "enable_ssh", is_flag=True, default=None, help="Enable SSH daemon on port 22")
+@click.option("--ssh-public-key", default=None, help="Authorized OpenSSH public key line")
+@click.option("--jupyter", "enable_jupyter", is_flag=True, default=None, help="Enable Jupyter on port 8888")
+@click.option("--auto-stop-minutes", type=int, default=None, help="Auto-stop pod after N minutes")
 @click.option("--shm-mb", type=int, default=None)
 @click.option("--mem-mb", type=int, default=None)
 @click.option("--cpus", type=float, default=None)
-@click.option("--workdir", default="/workspace", show_default=True)
+@click.option("--workdir", default=None)
 @click.option("--request-key", default=None)
 @click.option("--json", "as_json", is_flag=True)
 @click.argument("command", nargs=-1)
@@ -217,40 +270,62 @@ def pods_list(ctx: click.Context, status: str | None, as_json: bool) -> None:
 def pods_create(
     ctx: click.Context,
     name: str,
-    image: str,
-    gpu_count: int,
+    image: str | None,
+    template_id: str | None,
+    gpu_count: int | None,
     gpu_ids: tuple[str, ...],
-    keep_alive: bool,
+    gpu_shared: bool | None,
+    queue_if_busy: bool,
+    keep_alive: bool | None,
     env_pairs: tuple[str, ...],
     ports: tuple[str, ...],
+    volumes: tuple[str, ...],
+    secret_names: tuple[str, ...],
+    registry_id: str | None,
+    enable_ssh: bool | None,
+    ssh_public_key: str | None,
+    enable_jupyter: bool | None,
+    auto_stop_minutes: int | None,
     shm_mb: int | None,
     mem_mb: int | None,
     cpus: float | None,
-    workdir: str,
+    workdir: str | None,
     request_key: str | None,
     as_json: bool,
     command: tuple[str, ...],
 ) -> None:
     """Create a new pod."""
-    env: dict[str, str] = {}
-    for item in env_pairs:
-        if "=" not in item:
-            click.echo(f"Invalid --env {item!r}; expected KEY=VALUE", err=True)
-            sys.exit(2)
-        k, v = item.split("=", 1)
-        env[k] = v
-
-    payload: dict[str, Any] = {
-        "name": name,
-        "image": image,
-        "gpuCount": gpu_count,
-        "keepAlive": keep_alive,
-        "workdir": workdir,
-        "env": env,
-        "ports": list(ports),
-    }
+    payload: dict[str, Any] = {"name": name, "queueIfBusy": queue_if_busy}
+    if image is not None:
+        payload["image"] = image
+    if template_id is not None:
+        payload["templateId"] = template_id
+    if gpu_count is not None:
+        payload["gpuCount"] = gpu_count
     if gpu_ids:
         payload["gpuIds"] = list(gpu_ids)
+    if gpu_shared is not None:
+        payload["gpuShared"] = gpu_shared
+    if keep_alive is not None:
+        payload["keepAlive"] = keep_alive
+    if env_pairs:
+        payload["env"] = _parse_env_pairs(env_pairs)
+    if ports:
+        payload["ports"] = list(ports)
+    if volumes:
+        payload["volumes"] = _parse_volume_specs(volumes)
+    if secret_names:
+        payload["secretNames"] = list(secret_names)
+    if registry_id is not None:
+        payload["registryId"] = registry_id
+    if enable_ssh is not None:
+        payload["enableSsh"] = enable_ssh
+    if ssh_public_key is not None:
+        payload["sshPublicKey"] = ssh_public_key
+    if enable_jupyter is not None:
+        payload["enableJupyter"] = enable_jupyter
+    if auto_stop_minutes is not None:
+        payload["autoStopAfterMinutes"] = auto_stop_minutes
     if command:
         payload["command"] = list(command)
     if shm_mb is not None:
@@ -259,6 +334,8 @@ def pods_create(
         payload["memoryLimitMb"] = mem_mb
     if cpus is not None:
         payload["cpuCount"] = cpus
+    if workdir is not None:
+        payload["workdir"] = workdir
     if request_key is not None:
         payload["requestKey"] = request_key
 
@@ -267,9 +344,78 @@ def pods_create(
     if as_json:
         _print_json(data)
     else:
-        click.echo(f"Created pod {data['podId']} ({data['name']}) status={data['status']}")
+        q = f" (queue position #{data['queuePosition']})" if data.get("queuePosition") else ""
+        click.echo(f"Created pod {data['podId']} ({data['name']}) status={data['status']}{q}")
         for w in data.get("warnings") or []:
             click.echo(f"Warning: {w}", err=True)
+
+
+@pods.command("update")
+@click.argument("pod_id")
+@click.option("--name", default=None)
+@click.option("--image", default=None)
+@click.option("--gpu-count", type=int, default=None)
+@click.option("--gpu-shared/--gpu-exclusive", default=None)
+@click.option("--env", "env_pairs", multiple=True, help="Replace pod env with KEY=VALUE pairs")
+@click.option("--port", "ports", multiple=True)
+@click.option("--volume", "volumes", multiple=True, help="<vol>:<mount_path>[:ro|rw]")
+@click.option("--secret", "secret_names", multiple=True)
+@click.option("--auto-stop-minutes", type=int, default=None)
+@click.option("--clear-auto-stop", is_flag=True)
+@click.option("--recreate", is_flag=True, help="Confirm container recreation when changing container spec")
+@click.option("--no-start", is_flag=True, help="Do not restart pod after recreation")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def pods_update(
+    ctx: click.Context,
+    pod_id: str,
+    name: str | None,
+    image: str | None,
+    gpu_count: int | None,
+    gpu_shared: bool | None,
+    env_pairs: tuple[str, ...],
+    ports: tuple[str, ...],
+    volumes: tuple[str, ...],
+    secret_names: tuple[str, ...],
+    auto_stop_minutes: int | None,
+    clear_auto_stop: bool,
+    recreate: bool,
+    no_start: bool,
+    as_json: bool,
+) -> None:
+    """Update a pod's configuration (pass --recreate when changing container spec)."""
+    payload: dict[str, Any] = {
+        "clearAutoStop": clear_auto_stop,
+        "recreate": recreate,
+        "startAfterUpdate": not no_start,
+    }
+    if name is not None:
+        payload["name"] = name
+    if image is not None:
+        payload["image"] = image
+    if gpu_count is not None:
+        payload["gpuCount"] = gpu_count
+    if gpu_shared is not None:
+        payload["gpuShared"] = gpu_shared
+    if env_pairs:
+        payload["env"] = _parse_env_pairs(env_pairs)
+    if ports:
+        payload["ports"] = list(ports)
+    if volumes:
+        payload["volumes"] = _parse_volume_specs(volumes)
+    if secret_names:
+        payload["secretNames"] = list(secret_names)
+    if auto_stop_minutes is not None:
+        payload["autoStopAfterMinutes"] = auto_stop_minutes
+
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(
+        client.request_sync, "PATCH", f"/v1/pods/{pod_id}", json_body=payload
+    )
+    if as_json:
+        _print_json(data)
+    else:
+        click.echo(f"Updated pod {data['podId']} ({data['name']}) status={data['status']}")
 
 
 @pods.command("get")
@@ -288,6 +434,8 @@ def pods_get(ctx: click.Context, pod_id: str, workspace_size: bool, as_json: boo
 @pods.command("start")
 @click.argument("pod_id")
 @click.option("--gpu-id", "gpu_ids", multiple=True)
+@click.option("--gpu-shared/--gpu-exclusive", default=None)
+@click.option("--queue-if-busy", is_flag=True)
 @click.option("--recreate-if-missing", is_flag=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_context
@@ -295,19 +443,30 @@ def pods_start(
     ctx: click.Context,
     pod_id: str,
     gpu_ids: tuple[str, ...],
+    gpu_shared: bool | None,
+    queue_if_busy: bool,
     recreate_if_missing: bool,
     as_json: bool,
 ) -> None:
     """Start a stopped pod."""
-    payload: dict[str, Any] = {"recreateIfMissing": recreate_if_missing}
+    payload: dict[str, Any] = {
+        "queueIfBusy": queue_if_busy,
+        "recreateIfMissing": recreate_if_missing,
+    }
     if gpu_ids:
         payload["gpuIds"] = list(gpu_ids)
+    if gpu_shared is not None:
+        payload["gpuShared"] = gpu_shared
     client = _client_from_ctx(ctx)
-    data = _handle_api_call(client.request_sync, "POST", f"/v1/pods/{pod_id}/start", json_body=payload)
+    data = _handle_api_call(
+        client.request_sync, "POST", f"/v1/pods/{pod_id}/start", json_body=payload
+    )
     if as_json:
         _print_json(data)
     else:
-        click.echo(f"Started pod {data['podId']} status={data['status']} gpuHealthy={data.get('gpuHealthy')}")
+        click.echo(
+            f"Started pod {data['podId']} status={data['status']} gpuHealthy={data.get('gpuHealthy')}"
+        )
 
 
 @pods.command("stop")
@@ -316,7 +475,7 @@ def pods_start(
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_context
 def pods_stop(ctx: click.Context, pod_id: str, timeout: int, as_json: bool) -> None:
-    """Stop a running pod (releases GPUs, keeps container disk & /workspace)."""
+    """Stop a running or queued pod (releases GPUs, keeps container disk & /workspace)."""
     client = _client_from_ctx(ctx)
     data = _handle_api_call(
         client.request_sync, "POST", f"/v1/pods/{pod_id}/stop", json_body={"timeoutSeconds": timeout}
@@ -332,7 +491,7 @@ def pods_stop(ctx: click.Context, pod_id: str, timeout: int, as_json: bool) -> N
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_context
 def pods_delete(ctx: click.Context, pod_id: str, as_json: bool) -> None:
-    """Delete a pod, its container, and its /workspace."""
+    """Delete a pod, its container, and its private /workspace."""
     client = _client_from_ctx(ctx)
     data = _handle_api_call(client.request_sync, "DELETE", f"/v1/pods/{pod_id}")
     if as_json:
@@ -343,6 +502,11 @@ def pods_delete(ctx: click.Context, pod_id: str, as_json: bool) -> None:
             f"container={data['deletedContainer']} workspace={data['deletedWorkspace']} "
             f"released_gpus={len(data['releasedGpuIds'])}"
         )
+
+
+# ------------------------------------------------------------------
+# Exec, Logs, Processes, Shell, Copy
+# ------------------------------------------------------------------
 
 
 @main.command("exec")
@@ -365,7 +529,9 @@ def exec_cmd(
     if workdir:
         payload["workdir"] = workdir
     client = _client_from_ctx(ctx)
-    data = _handle_api_call(client.request_sync, "POST", f"/v1/pods/{pod_id}/exec", json_body=payload)
+    data = _handle_api_call(
+        client.request_sync, "POST", f"/v1/pods/{pod_id}/exec", json_body=payload
+    )
     if as_json:
         _print_json(data)
         return
@@ -431,7 +597,9 @@ def ps_start(
     if as_json:
         _print_json(data)
     else:
-        click.echo(f"Started process {data['processId']} pid={data.get('pid')} status={data['status']}")
+        click.echo(
+            f"Started process {data['processId']} pid={data.get('pid')} status={data['status']}"
+        )
 
 
 @ps.command("list")
@@ -567,3 +735,289 @@ def cp(ctx: click.Context, src: str, dst: str) -> None:
         sys.exit(2)
     res = subprocess.run(["docker", "cp", r_src, r_dst], check=False)
     sys.exit(res.returncode)
+
+
+# ------------------------------------------------------------------
+# Step 2: Templates, Volumes, Secrets, Registries
+# ------------------------------------------------------------------
+
+
+@main.group()
+def templates() -> None:
+    """Manage reusable pod templates."""
+
+
+@templates.command("create")
+@click.option("--name", required=True)
+@click.option("--image", required=True)
+@click.option("--description", default=None)
+@click.option("--gpu-count", default=1, show_default=True, type=int)
+@click.option("--gpu-shared", is_flag=True)
+@click.option("--keep-alive/--no-keep-alive", default=True, show_default=True)
+@click.option("--env", "env_pairs", multiple=True)
+@click.option("--port", "ports", multiple=True)
+@click.option("--secret", "secret_names", multiple=True)
+@click.option("--registry", "registry_id", default=None)
+@click.option("--ssh", "enable_ssh", is_flag=True)
+@click.option("--jupyter", "enable_jupyter", is_flag=True)
+@click.option("--auto-stop-minutes", type=int, default=None)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def templates_create(
+    ctx: click.Context,
+    name: str,
+    image: str,
+    description: str | None,
+    gpu_count: int,
+    gpu_shared: bool,
+    keep_alive: bool,
+    env_pairs: tuple[str, ...],
+    ports: tuple[str, ...],
+    secret_names: tuple[str, ...],
+    registry_id: str | None,
+    enable_ssh: bool,
+    enable_jupyter: bool,
+    auto_stop_minutes: int | None,
+    as_json: bool,
+) -> None:
+    """Create a reusable pod template."""
+    payload: dict[str, Any] = {
+        "name": name,
+        "image": image,
+        "gpuCount": gpu_count,
+        "gpuShared": gpu_shared,
+        "keepAlive": keep_alive,
+        "env": _parse_env_pairs(env_pairs),
+        "ports": list(ports),
+        "secretNames": list(secret_names),
+        "enableSsh": enable_ssh,
+        "enableJupyter": enable_jupyter,
+    }
+    if description:
+        payload["description"] = description
+    if registry_id:
+        payload["registryId"] = registry_id
+    if auto_stop_minutes is not None:
+        payload["autoStopAfterMinutes"] = auto_stop_minutes
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "POST", "/v1/templates", json_body=payload)
+    if as_json:
+        _print_json(data)
+    else:
+        click.echo(f"Created template {data['templateId']} ({data['name']}) image={data['image']}")
+
+
+@templates.command("list")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def templates_list(ctx: click.Context, as_json: bool) -> None:
+    """List pod templates."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "GET", "/v1/templates")
+    if as_json:
+        _print_json(data)
+        return
+    if not data:
+        click.echo("No templates.")
+        return
+    for t in data:
+        click.echo(f"{t['templateId']}  {t['name']:<20}  gpus={t['gpuCount']}  image={t['image']}")
+
+
+@templates.command("delete")
+@click.argument("template_id")
+@click.pass_context
+def templates_delete(ctx: click.Context, template_id: str) -> None:
+    """Delete a pod template."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "DELETE", f"/v1/templates/{template_id}")
+    click.echo(f"Deleted template {data['templateId']} ({data['name']})")
+
+
+@main.group()
+def volumes() -> None:
+    """Manage persistent shared volumes."""
+
+
+@volumes.command("create")
+@click.option("--name", required=True)
+@click.option("--description", default=None)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def volumes_create(
+    ctx: click.Context, name: str, description: str | None, as_json: bool
+) -> None:
+    """Create a named shared volume."""
+    payload: dict[str, Any] = {"name": name}
+    if description:
+        payload["description"] = description
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "POST", "/v1/volumes", json_body=payload)
+    if as_json:
+        _print_json(data)
+    else:
+        click.echo(f"Created volume {data['volumeId']} ({data['name']})")
+
+
+@volumes.command("list")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def volumes_list(ctx: click.Context, as_json: bool) -> None:
+    """List shared volumes."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "GET", "/v1/volumes")
+    if as_json:
+        _print_json(data)
+        return
+    if not data:
+        click.echo("No shared volumes.")
+        return
+    for v in data:
+        click.echo(
+            f"{v['volumeId']}  {v['name']:<20}  attached={len(v.get('attachedPodIds') or [])}"
+        )
+
+
+@volumes.command("delete")
+@click.argument("volume_id")
+@click.pass_context
+def volumes_delete(ctx: click.Context, volume_id: str) -> None:
+    """Delete a shared volume (refuses if attached to any pod)."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "DELETE", f"/v1/volumes/{volume_id}")
+    click.echo(f"Deleted volume {data['volumeId']} ({data['name']})")
+
+
+@main.group()
+def secrets() -> None:
+    """Manage encrypted secrets injected into pods."""
+
+
+@secrets.command("set")
+@click.argument("name")
+@click.option("--value", default=None, help="Secret value (omit to prompt or pass --value-stdin)")
+@click.option("--value-stdin", is_flag=True, help="Read secret value from stdin")
+@click.option("--description", default=None)
+@click.pass_context
+def secrets_set(
+    ctx: click.Context,
+    name: str,
+    value: str | None,
+    value_stdin: bool,
+    description: str | None,
+) -> None:
+    """Create or update an encrypted secret."""
+    if value_stdin:
+        secret_val = sys.stdin.read().rstrip("\r\n")
+    elif value is not None:
+        secret_val = value
+    else:
+        secret_val = click.prompt(f"Secret value for {name}", hide_input=True)
+    payload: dict[str, Any] = {"name": name, "value": secret_val}
+    if description:
+        payload["description"] = description
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "POST", "/v1/secrets", json_body=payload)
+    click.echo(f"Saved secret {data['name']}")
+
+
+@secrets.command("list")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def secrets_list(ctx: click.Context, as_json: bool) -> None:
+    """List secret names (values are never returned)."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "GET", "/v1/secrets")
+    if as_json:
+        _print_json(data)
+        return
+    if not data:
+        click.echo("No secrets.")
+        return
+    for s in data:
+        desc = f"  {s['description']}" if s.get("description") else ""
+        click.echo(f"{s['name']}{desc}")
+
+
+@secrets.command("delete")
+@click.argument("name")
+@click.pass_context
+def secrets_delete(ctx: click.Context, name: str) -> None:
+    """Delete a secret."""
+    client = _client_from_ctx(ctx)
+    _handle_api_call(client.request_sync, "DELETE", f"/v1/secrets/{name}")
+    click.echo(f"Deleted secret {name}")
+
+
+@main.group()
+def registries() -> None:
+    """Manage private container registry credentials."""
+
+
+@registries.command("add")
+@click.option("--name", required=True)
+@click.option("--server", required=True, help="Registry hostname e.g. ghcr.io, nvcr.io")
+@click.option("--username", required=True)
+@click.option("--password", default=None, help="Password/token (omit to prompt or pass --password-stdin)")
+@click.option("--password-stdin", is_flag=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def registries_add(
+    ctx: click.Context,
+    name: str,
+    server: str,
+    username: str,
+    password: str | None,
+    password_stdin: bool,
+    as_json: bool,
+) -> None:
+    """Save private registry credentials (encrypted at rest)."""
+    if password_stdin:
+        pw = sys.stdin.read().rstrip("\r\n")
+    elif password is not None:
+        pw = password
+    else:
+        pw = click.prompt(f"Password/token for {username}@{server}", hide_input=True)
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(
+        client.request_sync,
+        "POST",
+        "/v1/registries",
+        json_body={
+            "name": name,
+            "server": server,
+            "username": username,
+            "password": pw,
+        },
+    )
+    if as_json:
+        _print_json(data)
+    else:
+        click.echo(f"Saved registry {data['registryId']} ({data['name']}) -> {data['server']}")
+
+
+@registries.command("list")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def registries_list(ctx: click.Context, as_json: bool) -> None:
+    """List saved registries (passwords are never returned)."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "GET", "/v1/registries")
+    if as_json:
+        _print_json(data)
+        return
+    if not data:
+        click.echo("No registries.")
+        return
+    for r in data:
+        click.echo(f"{r['registryId']}  {r['name']:<20}  {r['username']}@{r['server']}")
+
+
+@registries.command("delete")
+@click.argument("registry_id")
+@click.pass_context
+def registries_delete(ctx: click.Context, registry_id: str) -> None:
+    """Delete a saved registry credential."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "DELETE", f"/v1/registries/{registry_id}")
+    click.echo(f"Deleted registry {data['registryId']} ({data['name']})")

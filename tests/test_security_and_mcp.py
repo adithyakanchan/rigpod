@@ -22,11 +22,12 @@ from rigpod.models import CreatePodRequest, ExecPodRequest, PodStatus, StartProc
 from rigpod.service import RigpodService
 from tests.fake_runtime import FakeRuntime
 
-EXPECTED_STEP1_TOOLS = {
+EXPECTED_TOOLS = {
     "get-capacity",
     "create-pod",
     "list-pods",
     "get-pod",
+    "update-pod",
     "start-pod",
     "stop-pod",
     "delete-pod",
@@ -36,6 +37,20 @@ EXPECTED_STEP1_TOOLS = {
     "list-processes",
     "get-process",
     "stop-process",
+    "create-template",
+    "list-templates",
+    "get-template",
+    "delete-template",
+    "create-volume",
+    "list-volumes",
+    "get-volume",
+    "delete-volume",
+    "create-secret",
+    "list-secrets",
+    "delete-secret",
+    "create-registry",
+    "list-registries",
+    "delete-registry",
 }
 
 
@@ -132,7 +147,8 @@ async def test_mcp_server_registers_all_13_tools_and_executes_end_to_end(
 
     tools = await mcp.list_tools()
     tool_by_name = {t.name: t for t in tools}
-    assert set(tool_by_name.keys()) == EXPECTED_STEP1_TOOLS
+    assert set(tool_by_name.keys()) == EXPECTED_TOOLS
+    assert len(tool_by_name) == 28
 
     # Verify read-only vs destructive annotations
     assert tool_by_name["get-capacity"].annotations.read_only_hint is True

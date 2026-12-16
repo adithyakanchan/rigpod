@@ -20,16 +20,26 @@ from rigpod.gpu import NvmlGpuProvider
 from rigpod.models import (
     CapacityResponse,
     CreatePodRequest,
+    CreateRegistryRequest,
+    CreateSecretRequest,
+    CreateTemplateRequest,
+    CreateVolumeRequest,
     DeletePodResponse,
+    DeleteVolumeResponse,
     ExecPodRequest,
     ExecPodResponse,
     PodLogsResponse,
     PodResponse,
     ProcessResponse,
+    RegistryMetadataResponse,
+    SecretMetadataResponse,
     StartPodRequest,
     StartProcessRequest,
     StopPodRequest,
     StopProcessRequest,
+    TemplateResponse,
+    UpdatePodRequest,
+    VolumeResponse,
 )
 from rigpod.runtime.docker_rt import DockerRuntime
 from rigpod.service import RigpodService
@@ -77,6 +87,10 @@ def create_app(service: RigpodService) -> FastAPI:
         pod_id: str, includeWorkspaceSize: bool = Query(default=False)
     ) -> PodResponse:
         return await service.get_pod(pod_id, include_workspace_size=includeWorkspaceSize)
+
+    @app.patch("/v1/pods/{pod_id}", response_model=PodResponse)
+    async def update_pod(pod_id: str, req: UpdatePodRequest) -> PodResponse:
+        return await service.update_pod(pod_id, req)
 
     @app.post("/v1/pods/{pod_id}/start", response_model=PodResponse)
     async def start_pod(pod_id: str, req: StartPodRequest | None = None) -> PodResponse:
@@ -134,6 +148,80 @@ def create_app(service: RigpodService) -> FastAPI:
         req: StopProcessRequest | None = None,
     ) -> ProcessResponse:
         return await service.stop_process(pod_id, process_id, req or StopProcessRequest())
+
+    # ------------------------------------------------------------------
+    # Templates
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/templates", response_model=TemplateResponse, status_code=201)
+    async def create_template(req: CreateTemplateRequest) -> TemplateResponse:
+        return await service.create_template(req)
+
+    @app.get("/v1/templates", response_model=list[TemplateResponse])
+    async def list_templates() -> list[TemplateResponse]:
+        return await service.list_templates()
+
+    @app.get("/v1/templates/{template_id}", response_model=TemplateResponse)
+    async def get_template(template_id: str) -> TemplateResponse:
+        return await service.get_template(template_id)
+
+    @app.delete("/v1/templates/{template_id}")
+    async def delete_template(template_id: str) -> dict[str, object]:
+        return await service.delete_template(template_id)
+
+    # ------------------------------------------------------------------
+    # Shared Volumes
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/volumes", response_model=VolumeResponse, status_code=201)
+    async def create_volume(req: CreateVolumeRequest) -> VolumeResponse:
+        return await service.create_volume(req)
+
+    @app.get("/v1/volumes", response_model=list[VolumeResponse])
+    async def list_volumes() -> list[VolumeResponse]:
+        return await service.list_volumes()
+
+    @app.get("/v1/volumes/{volume_id}", response_model=VolumeResponse)
+    async def get_volume(
+        volume_id: str, includeSize: bool = Query(default=False)
+    ) -> VolumeResponse:
+        return await service.get_volume(volume_id, include_size=includeSize)
+
+    @app.delete("/v1/volumes/{volume_id}", response_model=DeleteVolumeResponse)
+    async def delete_volume(volume_id: str) -> DeleteVolumeResponse:
+        return await service.delete_volume(volume_id)
+
+    # ------------------------------------------------------------------
+    # Secrets (values never returned)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/secrets", response_model=SecretMetadataResponse, status_code=201)
+    async def create_secret(req: CreateSecretRequest) -> SecretMetadataResponse:
+        return await service.create_secret(req)
+
+    @app.get("/v1/secrets", response_model=list[SecretMetadataResponse])
+    async def list_secrets() -> list[SecretMetadataResponse]:
+        return await service.list_secrets()
+
+    @app.delete("/v1/secrets/{name}")
+    async def delete_secret(name: str) -> dict[str, object]:
+        return await service.delete_secret(name)
+
+    # ------------------------------------------------------------------
+    # Private Container Registries (passwords never returned)
+    # ------------------------------------------------------------------
+
+    @app.post("/v1/registries", response_model=RegistryMetadataResponse, status_code=201)
+    async def create_registry(req: CreateRegistryRequest) -> RegistryMetadataResponse:
+        return await service.create_registry(req)
+
+    @app.get("/v1/registries", response_model=list[RegistryMetadataResponse])
+    async def list_registries() -> list[RegistryMetadataResponse]:
+        return await service.list_registries()
+
+    @app.delete("/v1/registries/{registry_id}")
+    async def delete_registry(registry_id: str) -> dict[str, object]:
+        return await service.delete_registry(registry_id)
 
     return app
 

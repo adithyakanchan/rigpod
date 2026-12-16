@@ -58,6 +58,7 @@ class RigpodConfig:
     reconcile_interval_seconds: float = 10.0
     helper_image: str = "alpine:3.20"
     gpu_probe_timeout_seconds: int = 15
+    default_ssh_public_key: str | None = None
     extra_mounts: list[ExtraMount] = field(default_factory=list)
 
     @property
@@ -68,11 +69,21 @@ class RigpodConfig:
     def workspaces_dir(self) -> Path:
         return self.data_root / "workspaces"
 
+    @property
+    def volumes_dir(self) -> Path:
+        return self.data_root / "volumes"
+
+    @property
+    def master_key_path(self) -> Path:
+        return self.data_root / ".master.key"
+
     def ensure_dirs(self) -> None:
         self.data_root.mkdir(parents=True, exist_ok=True)
         os.chmod(self.data_root, 0o700)
         self.workspaces_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.workspaces_dir, 0o700)
+        self.volumes_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.volumes_dir, 0o700)
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.socket_path.parent, 0o700)
 
@@ -136,6 +147,9 @@ class RigpodConfig:
         helper_image = str(
             os.environ.get("RIGPOD_HELPER_IMAGE") or _get("helper_image", "alpine:3.20")
         )
+        default_ssh_pub = os.environ.get("RIGPOD_SSH_PUBLIC_KEY") or _get(
+            "default_ssh_public_key", None
+        )
 
         return cls(
             data_root=Path(data_root_val).expanduser() if data_root_val else default_data_root(),
@@ -151,5 +165,6 @@ class RigpodConfig:
             min_free_disk_gb=min_free_disk_gb,
             reconcile_interval_seconds=reconcile_interval,
             helper_image=helper_image,
+            default_ssh_public_key=str(default_ssh_pub) if default_ssh_pub else None,
             extra_mounts=extra_mounts,
         )
