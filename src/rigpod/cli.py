@@ -19,6 +19,7 @@ from rigpod.config import RigpodConfig
 from rigpod.doctor import run_doctor
 from rigpod.errors import RigpodError
 from rigpod.mcp_server import run_mcp_stdio
+from rigpod.remote import RemoteSetupError, inspect_remote_target, render_instructions
 
 
 def _print_json(data: Any) -> None:
@@ -165,6 +166,21 @@ WantedBy=default.target
     click.echo("Enable and start with:")
     click.echo("  systemctl --user daemon-reload")
     click.echo("  systemctl --user enable --now rigpod")
+
+
+@main.command("remote-setup")
+@click.option("--alias", default=None, help="SSH alias to use on the laptop  [default: ssh_host, then gpu]")
+@click.pass_context
+def remote_setup(ctx: click.Context, alias: str | None) -> None:
+    """Show how to reach this server from anywhere over Tailscale (changes nothing)."""
+    cfg: RigpodConfig = ctx.obj["config"]
+    try:
+        target = inspect_remote_target(alias, cfg.ssh_host)
+    except RemoteSetupError as exc:
+        click.echo(f"[FAIL] {exc}", err=True)
+        click.echo(f"       Fix: {exc.fix}", err=True)
+        sys.exit(1)
+    click.echo(render_instructions(target), nl=False)
 
 
 @main.command()
