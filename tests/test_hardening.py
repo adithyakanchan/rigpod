@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import stat
 import tempfile
 from dataclasses import replace
@@ -502,6 +503,38 @@ async def test_lost_master_key_still_allows_listing_and_stopping(
         with pytest.raises(RigpodError, match="Restore the original master key"):
             await svc.create_pod(CreatePodRequest(name="p2", templateId="t", gpuCount=0))
         await svc.delete_pod(pod.podId)
+    finally:
+        await svc.stop()
+        db.close()
+
+
+async def test_wal_left_by_an_older_version_is_cleared_and_private(
+    tmp_config: RigpodConfig, fake_runtime: FakeRuntime, fake_gpu: FakeGpuProvider
+):
+    StateDB(tmp_config.db_path).close()
+    old = sqlite3.connect(tmp_config.db_path, isolation_level=None)
+    old.execute("PRAGMA secure_delete = OFF")
+    old.execute("CREATE TABLE gone (v TEXT)")
+    old.execute("INSERT INTO gone VALUES (?)", (SENTINEL,))
+    old.execute("DROP TABLE gone")  # no live row holds the value any more, only the WAL
+    wal = tmp_config.db_path.with_name("rigpod.db-wal")
+    sidecars = [wal, tmp_config.db_path.with_name("rigpod.db-shm")]
+    # Copy the files as a killed service leaves them: closing normally would remove the WAL.
+    saved = {path: path.read_bytes() for path in (tmp_config.db_path, *sidecars)}
+    old.close()
+    for path, content in saved.items():
+        path.write_bytes(content)
+        path.chmod(0o644)
+    assert SENTINEL.encode() in saved[wal]
+
+    db = StateDB(tmp_config.db_path)
+    svc = RigpodService(tmp_config, db, fake_runtime, fake_gpu, start_callback_server=False)
+    await svc.start()
+    try:
+        for path in sidecars:
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600, path.name
+        for path in (tmp_config.db_path, wal):
+            assert SENTINEL.encode() not in path.read_bytes(), path.name
     finally:
         await svc.stop()
         db.close()
