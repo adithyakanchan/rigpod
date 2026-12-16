@@ -2,7 +2,7 @@
 
 All notable changes to `rigpod` will be documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-16
 
 ### Added
 - **`rigpod remote-setup`**: prints the laptop steps for using the server from anywhere over Tailscale, with the server name, username, and rigpod path filled in. It also points out Tailscale key expiry and Tailscale SSH. Read-only, no new dependencies.
