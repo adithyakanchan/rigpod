@@ -31,6 +31,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: build
+    if: ${{ vars.ENABLE_PYPI_PUBLISH == 'true' }}
     runs-on: ubuntu-latest
     environment:
       name: pypi
