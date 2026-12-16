@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-unit:
+    name: Lint & Unit Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --python ${{ matrix.python-version }} --extra dev
+      - name: Lint with ruff
+        run: uv run --python ${{ matrix.python-version }} ruff check src tests
+      - name: Run unit tests
+        run: uv run --python ${{ matrix.python-version }} pytest -v -m "not docker"
+
+  docker-integration:
+    name: Docker CPU Integration Tests (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install dependencies
+        run: uv sync --python 3.12 --extra dev
+      - name: Pre-pull alpine:3.20
+        run: docker pull alpine:3.20
+      - name: Run real Docker integration tests
+        env:
+          RIGPOD_DOCKER_TESTS: "1"
+        run: uv run --python 3.12 pytest -v -m docker
+
+  package-build:
+    name: Build & Smoke-Test Wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Build sdist and wheel
+        run: uv build
+      - name: Smoke-test installed wheel
+        run: |
+          uv venv --python 3.12 /tmp/smoke-venv
+          uv pip install --python /tmp/smoke-venv/bin/python dist/*.whl
+          /tmp/smoke-venv/bin/rigpod --version
+          /tmp/smoke-venv/bin/rigpod --help

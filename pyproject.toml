@@ -10,6 +10,20 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
 authors = [{ name = "rigpod contributors" }]
+keywords = ["gpu", "docker", "nvidia", "mcp", "cuda", "pytorch", "pods", "ai-agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: System :: Systems Administration",
+]
 dependencies = [
     "click>=8.1.7",
     "cryptography>=43.0.0",
@@ -21,6 +35,11 @@ dependencies = [
     "pydantic>=2.9.0",
     "uvicorn>=0.32.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/adithyakanchan/rigpod"
+Repository = "https://github.com/adithyakanchan/rigpod"
+Issues = "https://github.com/adithyakanchan/rigpod/issues"
 
 [project.optional-dependencies]
 dev = [
@@ -40,6 +59,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["."]
+markers = [
+    "docker: real Docker Engine integration tests (requires RIGPOD_DOCKER_TESTS=1)",
+]
 
 [tool.ruff]
 line-length = 100
