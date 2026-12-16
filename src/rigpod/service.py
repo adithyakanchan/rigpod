@@ -146,8 +146,8 @@ class RigpodService:
         changed += self.db.rewrite_column("pods", "access_info_json", drop_url_token)
         for table in ("pods", "serverless_jobs"):
             changed += self.db.rewrite_column(table, "request_fingerprint", box.ensure_fingerprint)
+        self.db.scrub_deleted_data(force=changed > 0)
         if changed:
-            self.db.truncate_wal()
             logger.info("Encrypted %d credential fields stored by an older version", changed)
 
     async def start(self) -> None:

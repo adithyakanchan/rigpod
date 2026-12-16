@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import sqlite3
 import threading
@@ -23,7 +24,11 @@ from rigpod.models import (
     WorkerStatus,
 )
 
+logger = logging.getLogger(__name__)
+
 CURRENT_SCHEMA_VERSION = 4
+# Stored as SQLite's `application_id` once data deleted by older versions has been erased ("RIGP")
+_SCRUBBED_MARKER = 0x52494750
 
 
 def utc_now_iso() -> str:
@@ -315,7 +320,11 @@ class StateDB:
         self.db_path = db_path
         self._lock = threading.RLock()
         db_path.touch(mode=0o600)
-        db_path.chmod(0o600)  # SQLite gives its -wal and -shm files the same mode
+        db_path.chmod(0o600)  # SQLite gives new -wal and -shm files the same mode
+        for suffix in ("-wal", "-shm"):  # left by an older version with a wider mode
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if sidecar.exists():
+                sidecar.chmod(0o600)
         self._conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
@@ -416,10 +425,21 @@ class StateDB:
             cur.executemany(f"UPDATE {table} SET {column} = ? WHERE id = ?", changed)
         return len(changed)
 
-    def truncate_wal(self) -> None:
-        """Drop superseded page images, which can still hold overwritten values."""
+    def scrub_deleted_data(self, *, force: bool) -> None:
+        """Remove values that older versions deleted or overwrote but left in unused file space.
+
+        Unless forced, the file is rebuilt only once: `secure_delete` now erases values right away.
+        """
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            marker = self._conn.execute("PRAGMA application_id").fetchone()[0]
+            if marker == _SCRUBBED_MARKER and not force:
+                return
+            try:
+                self._conn.execute("VACUUM")
+                self._conn.execute(f"PRAGMA application_id = {_SCRUBBED_MARKER}")
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError as exc:  # e.g. disk full; tried again on next start
+                logger.warning("Could not erase old data from %s: %s", self.db_path, exc)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Cursor]:

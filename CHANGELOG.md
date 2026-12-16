@@ -2,7 +2,7 @@
 
 All notable changes to `rigpod` will be documented in this file.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-17
 
 Security hardening for the first public release.
 
@@ -24,7 +24,7 @@ Security hardening for the first public release.
 ### Fixed
 - **Starting rigpod removed serverless workers belonging to other rigpod instances** on the same Docker daemon. Startup, stop, delete, and recreate now only touch containers this instance owns.
 - Rejected requests could repeat passwords, secrets, and environment values in API, CLI, and MCP error messages.
-- Environment values and Jupyter tokens were stored unencrypted. Existing ones are encrypted on first start.
+- Environment values and Jupyter tokens were stored unencrypted. Existing ones are encrypted on first start, and the database is rebuilt once to erase values that older versions had already deleted.
 - The Jupyter token was visible in the container's process list.
 - An existing Docker network without container isolation could be used for serverless workers.
 - Worker callbacks were accepted before the worker's IP address was known, and a worker's token stayed valid after it stopped.
