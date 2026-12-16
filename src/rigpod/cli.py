@@ -36,6 +36,8 @@ def _handle_api_call(fn, *args, **kwargs) -> Any:
         return fn(*args, **kwargs)
     except RigpodError as exc:
         click.echo(f"Error [{exc.code}]: {exc.message}", err=True)
+        if exc.details.get("requiresSecretNames"):
+            click.echo("Use --secret NAME for each secret to keep, or --no-secrets.", err=True)
         sys.exit(1)
 
 
@@ -43,7 +45,8 @@ def _parse_env_pairs(env_pairs: tuple[str, ...]) -> dict[str, str]:
     env: dict[str, str] = {}
     for item in env_pairs:
         if "=" not in item:
-            click.echo(f"Invalid --env {item!r}; expected KEY=VALUE", err=True)
+            # Don't repeat the item: it may be a bare credential.
+            click.echo("Invalid --env; expected KEY=VALUE", err=True)
             sys.exit(2)
         k, v = item.split("=", 1)
         env[k] = v
@@ -62,9 +65,31 @@ def _parse_volume_specs(specs: tuple[str, ...]) -> list[dict[str, Any]]:
             )
             sys.exit(2)
         vol_id, mpath = parts[0], parts[1]
-        ro = len(parts) == 3 and parts[2].lower() == "ro"
-        out.append({"volumeId": vol_id, "mountPath": mpath, "readOnly": ro})
+        mode = parts[2].lower() if len(parts) == 3 else "rw"
+        if mode not in ("ro", "rw"):
+            click.echo(f"Invalid --volume mode {parts[2]!r}; expected ro or rw", err=True)
+            sys.exit(2)
+        out.append({"volumeId": vol_id, "mountPath": mpath, "readOnly": mode == "ro"})
     return out
+
+
+def _set_secret_names(
+    payload: dict[str, Any], secret_names: tuple[str, ...], no_secrets: bool
+) -> None:
+    """Send an explicit secret list only when asked to; leaving it out inherits."""
+    if secret_names and no_secrets:
+        click.echo("Use either --secret or --no-secrets, not both", err=True)
+        sys.exit(2)
+    if secret_names or no_secrets:
+        payload["secretNames"] = list(secret_names)
+
+
+def _warn_visible_credential(option: str) -> None:
+    click.echo(
+        f"Warning: {option} leaves the value in your shell history and visible to other users "
+        f"while the command runs. Omit it to be prompted, or use {option}-stdin.",
+        err=True,
+    )
 
 
 @click.group()
@@ -103,7 +128,11 @@ def serve(ctx: click.Context, log_level: str) -> None:
         f"Starting rigpod {__version__} on unix://{cfg.socket_path} (data={cfg.data_root})",
         err=True,
     )
-    run_server(cfg, log_level=log_level)
+    try:
+        run_server(cfg, log_level=log_level)
+    except RuntimeError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
 
 
 @main.command()
@@ -274,7 +303,8 @@ def pods_list(ctx: click.Context, status: str | None, as_json: bool) -> None:
 @click.option("--env", "env_pairs", multiple=True, help="KEY=VALUE (repeatable)")
 @click.option("--port", "ports", multiple=True, help="Port spec e.g. 8888/http (repeatable)")
 @click.option("--volume", "volumes", multiple=True, help="<vol>:<mount_path>[:ro|rw] (repeatable)")
-@click.option("--secret", "secret_names", multiple=True, help="Attach stored secret name (repeatable)")
+@click.option("--secret", "secret_names", multiple=True, help="Attach stored secret (repeatable; replaces the template's)")
+@click.option("--no-secrets", is_flag=True, help="Attach no secrets, not even inherited ones")
 @click.option("--registry", "registry_id", default=None, help="Private registry ID or name")
 @click.option("--ssh", "enable_ssh", is_flag=True, default=None, help="Enable SSH daemon on port 22")
 @click.option("--ssh-public-key", default=None, help="Authorized OpenSSH public key line")
@@ -302,6 +332,7 @@ def pods_create(
     ports: tuple[str, ...],
     volumes: tuple[str, ...],
     secret_names: tuple[str, ...],
+    no_secrets: bool,
     registry_id: str | None,
     enable_ssh: bool | None,
     ssh_public_key: str | None,
@@ -335,8 +366,7 @@ def pods_create(
         payload["ports"] = list(ports)
     if volumes:
         payload["volumes"] = _parse_volume_specs(volumes)
-    if secret_names:
-        payload["secretNames"] = list(secret_names)
+    _set_secret_names(payload, secret_names, no_secrets)
     if registry_id is not None:
         payload["registryId"] = registry_id
     if enable_ssh is not None:
@@ -380,7 +410,8 @@ def pods_create(
 @click.option("--env", "env_pairs", multiple=True, help="Replace pod env with KEY=VALUE pairs")
 @click.option("--port", "ports", multiple=True)
 @click.option("--volume", "volumes", multiple=True, help="<vol>:<mount_path>[:ro|rw]")
-@click.option("--secret", "secret_names", multiple=True)
+@click.option("--secret", "secret_names", multiple=True, help="Replace attached secrets (repeatable)")
+@click.option("--no-secrets", is_flag=True, help="Detach all secrets")
 @click.option("--auto-stop-minutes", type=int, default=None)
 @click.option("--clear-auto-stop", is_flag=True)
 @click.option("--recreate", is_flag=True, help="Confirm container recreation when changing container spec")
@@ -398,6 +429,7 @@ def pods_update(
     ports: tuple[str, ...],
     volumes: tuple[str, ...],
     secret_names: tuple[str, ...],
+    no_secrets: bool,
     auto_stop_minutes: int | None,
     clear_auto_stop: bool,
     recreate: bool,
@@ -424,8 +456,7 @@ def pods_update(
         payload["ports"] = list(ports)
     if volumes:
         payload["volumes"] = _parse_volume_specs(volumes)
-    if secret_names:
-        payload["secretNames"] = list(secret_names)
+    _set_secret_names(payload, secret_names, no_secrets)
     if auto_stop_minutes is not None:
         payload["autoStopAfterMinutes"] = auto_stop_minutes
 
@@ -727,6 +758,23 @@ def shell(ctx: click.Context, pod_id: str, shell_bin: str | None) -> None:
 
 
 @main.command()
+@click.argument("pod_id")
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def jupyter(ctx: click.Context, pod_id: str, as_json: bool) -> None:
+    """Print a pod's Jupyter sign-in link. It contains an access token, so don't share it."""
+    client = _client_from_ctx(ctx)
+    data = _handle_api_call(client.request_sync, "GET", f"/v1/pods/{pod_id}/jupyter-url")
+    if as_json:
+        _print_json(data)
+        return
+    if data.get("jupyterTunnelCommand"):
+        click.echo("From another machine, first run this there and leave it open:")
+        click.echo(f"  {data['jupyterTunnelCommand']}")
+    click.echo(data["jupyterUrl"])
+
+
+@main.command()
 @click.argument("src")
 @click.argument("dst")
 @click.pass_context
@@ -916,7 +964,7 @@ def secrets() -> None:
 
 @secrets.command("set")
 @click.argument("name")
-@click.option("--value", default=None, help="Secret value (omit to prompt or pass --value-stdin)")
+@click.option("--value", default=None, help="Secret value; visible to other users, so prefer the prompt or --value-stdin")
 @click.option("--value-stdin", is_flag=True, help="Read secret value from stdin")
 @click.option("--description", default=None)
 @click.pass_context
@@ -931,6 +979,7 @@ def secrets_set(
     if value_stdin:
         secret_val = sys.stdin.read().rstrip("\r\n")
     elif value is not None:
+        _warn_visible_credential("--value")
         secret_val = value
     else:
         secret_val = click.prompt(f"Secret value for {name}", hide_input=True)
@@ -979,7 +1028,7 @@ def registries() -> None:
 @click.option("--name", required=True)
 @click.option("--server", required=True, help="Registry hostname e.g. ghcr.io, nvcr.io")
 @click.option("--username", required=True)
-@click.option("--password", default=None, help="Password/token (omit to prompt or pass --password-stdin)")
+@click.option("--password", default=None, help="Password/token; visible to other users, so prefer the prompt or --password-stdin")
 @click.option("--password-stdin", is_flag=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_context
@@ -996,6 +1045,7 @@ def registries_add(
     if password_stdin:
         pw = sys.stdin.read().rstrip("\r\n")
     elif password is not None:
+        _warn_visible_credential("--password")
         pw = password
     else:
         pw = click.prompt(f"Password/token for {username}@{server}", hide_input=True)
@@ -1064,7 +1114,8 @@ def endpoints() -> None:
 @click.option("--gpu-shared", is_flag=True, default=None)
 @click.option("--workdir", default=None)
 @click.option("--env", "env_pairs", multiple=True)
-@click.option("--secret", "secret_names", multiple=True)
+@click.option("--secret", "secret_names", multiple=True, help="Attach stored secret (repeatable; replaces the template's)")
+@click.option("--no-secrets", is_flag=True, help="Attach no secrets, not even inherited ones")
 @click.option("--volume", "volumes", multiple=True, help="<vol>:<mount_path>[:ro|rw]")
 @click.option("--registry", "registry_id", default=None)
 @click.option("--http-port", type=int, default=8000, show_default=True)
@@ -1092,6 +1143,7 @@ def endpoints_create(
     workdir: str | None,
     env_pairs: tuple[str, ...],
     secret_names: tuple[str, ...],
+    no_secrets: bool,
     volumes: tuple[str, ...],
     registry_id: str | None,
     http_port: int,
@@ -1136,8 +1188,7 @@ def endpoints_create(
         payload["workdir"] = workdir
     if env_pairs:
         payload["env"] = _parse_env_pairs(env_pairs)
-    if secret_names:
-        payload["secretNames"] = list(secret_names)
+    _set_secret_names(payload, secret_names, no_secrets)
     if volumes:
         payload["volumes"] = _parse_volume_specs(volumes)
     if registry_id is not None:
@@ -1193,6 +1244,8 @@ def endpoints_get(ctx: click.Context, endpoint_id: str) -> None:
 @endpoints.command("update")
 @click.argument("endpoint_id")
 @click.option("--image", default=None)
+@click.option("--secret", "secret_names", multiple=True, help="Replace attached secrets (repeatable)")
+@click.option("--no-secrets", is_flag=True, help="Detach all secrets")
 @click.option("--min-workers", type=int, default=None)
 @click.option("--max-workers", type=int, default=None)
 @click.option("--idle-timeout", type=int, default=None)
@@ -1203,6 +1256,8 @@ def endpoints_update(
     ctx: click.Context,
     endpoint_id: str,
     image: str | None,
+    secret_names: tuple[str, ...],
+    no_secrets: bool,
     min_workers: int | None,
     max_workers: int | None,
     idle_timeout: int | None,
@@ -1213,6 +1268,7 @@ def endpoints_update(
     payload: dict[str, Any] = {"resetHealth": reset_health}
     if image is not None:
         payload["image"] = image
+    _set_secret_names(payload, secret_names, no_secrets)
     if min_workers is not None:
         payload["minWorkers"] = min_workers
     if max_workers is not None:

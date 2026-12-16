@@ -63,6 +63,26 @@ async def _wait_status(
     raise AssertionError(f"Pod {pod_id} did not reach {target}")
 
 
+def test_real_docker_existing_network_without_isolation_is_rejected():
+    import docker
+
+    name = "rigpod-it-foreign"
+    client = docker.from_env()
+    network = client.networks.create(name, driver="bridge")
+    try:
+        with pytest.raises(ConflictError):
+            DockerRuntime().ensure_serverless_network(
+                network_name=name,
+                bridge_name="rigpodit1",
+                subnet="172.30.242.0/24",
+                gateway="172.30.242.1",
+            )
+        network.reload()  # still there
+    finally:
+        network.remove()
+        client.close()
+
+
 @pytest.fixture
 def docker_env():
     root = Path(tempfile.mkdtemp(prefix="rigpod-it-"))
@@ -84,7 +104,7 @@ async def test_real_docker_cpu_pod_exec_timeout_stop_and_symlink_cleanup(docker_
     host_secret.write_text("KEEP_ME", encoding="utf-8")
 
     db = StateDB(cfg.db_path)
-    rt = DockerRuntime(helper_image=TEST_IMAGE)
+    rt = DockerRuntime()  # the default helper image, pulled by digest
     svc = RigpodService(cfg, db, rt, NvmlGpuProvider())
     await svc.start()
     pod_id = None
@@ -166,7 +186,27 @@ async def test_real_docker_cpu_pod_exec_timeout_stop_and_symlink_cleanup(docker_
         disk_chk = await svc.exec_pod(pod_id, ExecPodRequest(command=["cat", "/root/disk.txt"]))
         assert disk_chk.output.strip() == "disk-ok"
 
-        # 5. Delete cleans root-owned /workspace via helper container without touching host_secret
+        # 5. The Jupyter token reaches the server through a private file, not its arguments
+        fake_jupyter = (
+            'if [ "$2" = --version ]; then exit 0; fi\n'
+            'cfg="${JUPYTER_CONFIG_PATH%%:*}/jupyter_server_config.json"\n'
+            '{ echo "args: $*"; stat -c "mode: %a" "$cfg"; cat "$cfg"; } > /root/out.tmp\n'
+            "mv /root/out.tmp /root/jupyter.txt\n"
+        )
+        install = "printf '#!/bin/sh\\n%s' \"$1\" > /usr/bin/jupyter && chmod 755 /usr/bin/jupyter"
+        await svc.exec_pod(
+            pod_id, ExecPodRequest(command=["sh", "-c", install, "install", fake_jupyter])
+        )
+        assert restarted.containerId
+        assert rt.start_jupyter_server(restarted.containerId, token="tok-123")[0] is True
+        wait = "for i in 1 2 3 4 5 6 7 8 9 10; do cat /root/jupyter.txt && exit; sleep 1; done"
+        seen = await svc.exec_pod(pod_id, ExecPodRequest(command=["sh", "-c", wait]))
+        args, mode, config = seen.output.strip().splitlines()[-3:]
+        assert args.startswith("args: lab --ip=0.0.0.0") and "tok-123" not in args
+        assert mode == "mode: 600"
+        assert '"IdentityProvider":{"token":"tok-123"}' in config
+
+        # 6. Delete cleans root-owned /workspace via helper container without touching host_secret
         deleted = await svc.delete_pod(pod_id)
         pod_id = None
         assert deleted.deletedContainer is True

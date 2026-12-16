@@ -95,6 +95,16 @@ class ContainerState:
     container_ip: str | None = None
     instance_id: str | None = None
 
+    def is_owned_by(self, instance_id: str, owner_id: str) -> bool:
+        """Whether this container, found by an ID saved in our database, is really ours.
+
+        A copied data directory holds IDs of another instance's containers. Containers made
+        before v0.2.1 have no instance label, so the matching pod/worker label decides.
+        """
+        if owner_id not in (self.pod_id, self.worker_id):
+            return False
+        return self.instance_id is None or self.instance_id == instance_id
+
 
 @dataclass
 class ExecResult:
@@ -179,7 +189,6 @@ class ContainerRuntime(Protocol):
         network_name: str,
         gateway_ip: str,
         port: int,
-        preferred_image: str | None = None,
     ) -> tuple[bool, str]: ...
 
     def start_container(self, container_id: str) -> ContainerState: ...
@@ -251,17 +260,9 @@ class ContainerRuntime(Protocol):
         max_bytes: int = 65536,
     ) -> LogsResult: ...
 
-    def workspace_size_bytes(
-        self,
-        workspace_path: str,
-        preferred_image: str | None = None,
-    ) -> int | None: ...
+    def workspace_size_bytes(self, workspace_path: str) -> int | None: ...
 
-    def cleanup_workspace(
-        self,
-        workspace_path: str,
-        preferred_image: str | None = None,
-    ) -> tuple[bool, int | None]: ...
+    def cleanup_workspace(self, workspace_path: str) -> tuple[bool, int | None]: ...
 
     def start_ssh_daemon(
         self,

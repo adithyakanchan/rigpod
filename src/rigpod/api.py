@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import os
 import socket
+import stat
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
-from rigpod import __version__
+from rigpod import __version__, models
 from rigpod.config import RigpodConfig
 from rigpod.db import StateDB
 from rigpod.errors import RigpodError
@@ -32,6 +35,7 @@ from rigpod.models import (
     ExecPodRequest,
     ExecPodResponse,
     JobResponse,
+    JupyterUrlResponse,
     PodLogsResponse,
     PodResponse,
     ProcessResponse,
@@ -50,6 +54,19 @@ from rigpod.models import (
 )
 from rigpod.runtime.docker_rt import DockerRuntime
 from rigpod.service import RigpodService
+from rigpod.validation import describe_validation_errors, summarize
+
+# Names that may appear in an error's location. Anything else was chosen by the caller.
+_KNOWN_FIELDS = frozenset(
+    {"body", "query", "path", "includeWorkspaceSize", "includeSize", "tail", "since", "maxBytes"}
+    | {"tailLines", "status", "limit", "sinceSeq", "maxOutputChars"}
+).union(
+    *(
+        model.model_fields
+        for model in vars(models).values()
+        if isinstance(model, type) and issubclass(model, BaseModel)
+    )
+)
 
 
 def create_app(service: RigpodService) -> FastAPI:
@@ -73,6 +90,16 @@ def create_app(service: RigpodService) -> FastAPI:
     async def _handle_rigpod_error(_req: Request, exc: RigpodError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
 
+    @app.exception_handler(RequestValidationError)
+    async def _handle_invalid_request(
+        _req: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors = describe_validation_errors(exc.errors(), _KNOWN_FIELDS)
+        body = RigpodError(
+            summarize(errors), code="validation_error", details={"errors": errors}
+        ).to_dict()
+        return JSONResponse(status_code=422, content=body)
+
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
@@ -94,6 +121,10 @@ def create_app(service: RigpodService) -> FastAPI:
         pod_id: str, includeWorkspaceSize: bool = Query(default=False)
     ) -> PodResponse:
         return await service.get_pod(pod_id, include_workspace_size=includeWorkspaceSize)
+
+    @app.get("/v1/pods/{pod_id}/jupyter-url", response_model=JupyterUrlResponse)
+    async def get_jupyter_url(pod_id: str) -> JupyterUrlResponse:
+        return await service.get_jupyter_url(pod_id)
 
     @app.patch("/v1/pods/{pod_id}", response_model=PodResponse)
     async def update_pod(pod_id: str, req: UpdatePodRequest) -> PodResponse:
@@ -293,29 +324,54 @@ def create_app(service: RigpodService) -> FastAPI:
     return app
 
 
-def bind_private_unix_socket(socket_path: Path) -> socket.socket:
-    """Bind a Unix domain socket with mode 0600 in a 0700 directory (no race window)."""
-    socket_path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(socket_path.parent, 0o700)
+def _prepare_socket_dir(socket_path: Path) -> None:
+    """Create or check the socket's private directory without altering a shared one."""
+    directory = socket_path.parent
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise RuntimeError(f"Socket directory {directory} must be a real directory, not a link")
+    if info.st_uid != os.getuid():
+        raise RuntimeError(f"Socket directory {directory} is owned by another user")
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        # Only tighten a directory that is clearly ours; chmod on e.g. $HOME would lock others out.
+        if any(entry.name != socket_path.name for entry in directory.iterdir()):
+            raise RuntimeError(
+                f"Socket directory {directory} is accessible to other users and contains other "
+                "files. Point `socket_path` at a dedicated directory."
+            )
+        directory.chmod(0o700)
 
-    if socket_path.exists():
-        # Verify no active rigpod service is already listening on this socket
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+
+def _remove_stale_socket(socket_path: Path) -> None:
+    """Unlink a leftover socket only after confirming that nothing is listening on it."""
+    try:
+        info = socket_path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(info.st_mode):
+        raise RuntimeError(f"{socket_path} exists and is not a socket; refusing to replace it")
+    if info.st_uid != os.getuid():
+        raise RuntimeError(f"{socket_path} is owned by another user; refusing to replace it")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
         try:
             probe.connect(str(socket_path))
-            probe.close()
-            raise RuntimeError(
-                f"Another rigpod service is already listening on {socket_path}"
-            )
         except ConnectionRefusedError:
             socket_path.unlink(missing_ok=True)
-        except OSError:
-            socket_path.unlink(missing_ok=True)
-        finally:
-            try:
-                probe.close()
-            except Exception:
-                pass
+            return
+        except OSError as exc:
+            raise RuntimeError(f"Cannot tell whether {socket_path} is in use: {exc}") from exc
+    raise RuntimeError(f"Another rigpod service is already listening on {socket_path}")
+
+
+def bind_private_unix_socket(socket_path: Path) -> socket.socket:
+    """Bind a Unix domain socket with mode 0600 in a 0700 directory (no race window)."""
+    _prepare_socket_dir(socket_path)
+    _remove_stale_socket(socket_path)
 
     old_umask = os.umask(0o177)
     try:
@@ -332,7 +388,11 @@ def run_server(config: RigpodConfig, *, log_level: str = "info") -> None:
     """Run the rigpod service on its private Unix socket."""
     config.ensure_dirs()
     db = StateDB(config.db_path)
-    runtime = DockerRuntime(helper_image=config.helper_image, ssh_host=config.ssh_host)
+    runtime = DockerRuntime(
+        helper_image=config.helper_image,
+        ssh_host=config.ssh_host,
+        inject_docker_proxy=config.inject_docker_proxy,
+    )
     gpu_provider = NvmlGpuProvider()
     service = RigpodService(config=config, db=db, runtime=runtime, gpu_provider=gpu_provider)
     app = create_app(service)

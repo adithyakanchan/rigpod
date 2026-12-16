@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,6 +34,7 @@ BASE_SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA secure_delete = ON;
 PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS pods (
@@ -313,6 +314,8 @@ class StateDB:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._lock = threading.RLock()
+        db_path.touch(mode=0o600)
+        db_path.chmod(0o600)  # SQLite gives its -wal and -shm files the same mode
         self._conn = sqlite3.connect(
             str(db_path),
             check_same_thread=False,
@@ -402,6 +405,21 @@ class StateDB:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def rewrite_column(self, table: str, column: str, convert: Callable[[str], str]) -> int:
+        """Apply `convert` to every non-empty value of a text column; returns rows changed."""
+        with self.transaction() as cur:
+            rows = cur.execute(
+                f"SELECT id, {column} AS value FROM {table} WHERE {column} IS NOT NULL"
+            ).fetchall()
+            changed = [(new, r["id"]) for r in rows if (new := convert(r["value"])) != r["value"]]
+            cur.executemany(f"UPDATE {table} SET {column} = ? WHERE id = ?", changed)
+        return len(changed)
+
+    def truncate_wal(self) -> None:
+        """Drop superseded page images, which can still hold overwritten values."""
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Cursor]:
@@ -707,12 +725,11 @@ class StateDB:
         cpu_count: float | None,
         keep_alive: bool,
         command: list[str] | None,
-        env: dict[str, str],
+        env_json: str,
         ports_spec: list[str],
         enable_ssh: bool = False,
         ssh_public_key: str | None = None,
         enable_jupyter: bool = False,
-        jupyter_token: str | None = None,
         auto_stop_minutes: int | None = None,
         volumes_json: str = "[]",
         secret_names: list[str] | None = None,
@@ -777,13 +794,13 @@ class StateDB:
                     id, name, image, status, gpu_count, gpu_shared, assigned_gpu_ids_json,
                     queued_at, workdir, workspace_path, shm_size_mb, memory_limit_mb, cpu_count,
                     keep_alive, command_json, env_json, ports_spec_json, ports_bound_json,
-                    enable_ssh, ssh_public_key, enable_jupyter, jupyter_token,
+                    enable_ssh, ssh_public_key, enable_jupyter,
                     auto_stop_minutes, volumes_json, secret_names_json, registry_id, template_id,
                     pull_progress_json, warnings_json, request_key, request_fingerprint,
                     created_at, updated_at
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]',
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -802,12 +819,11 @@ class StateDB:
                     cpu_count,
                     1 if keep_alive else 0,
                     json.dumps(command) if command is not None else None,
-                    json.dumps(env),
+                    env_json,
                     json.dumps(ports_spec),
                     1 if enable_ssh else 0,
                     ssh_public_key,
                     1 if enable_jupyter else 0,
-                    jupyter_token,
                     auto_stop_minutes,
                     volumes_json,
                     json.dumps(secret_names or []),
@@ -1182,7 +1198,7 @@ class StateDB:
         gpu_shared: bool,
         command: list[str] | None,
         keep_alive: bool,
-        env: dict[str, str],
+        env_json: str,
         ports_spec: list[str],
         shm_size_mb: int | None,
         memory_limit_mb: int | None,
@@ -1217,7 +1233,7 @@ class StateDB:
                     1 if gpu_shared else 0,
                     json.dumps(command) if command is not None else None,
                     1 if keep_alive else 0,
-                    json.dumps(env),
+                    env_json,
                     json.dumps(ports_spec),
                     shm_size_mb,
                     memory_limit_mb,

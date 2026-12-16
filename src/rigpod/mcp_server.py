@@ -9,11 +9,13 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import ValidationError
 
 from rigpod import __version__
 from rigpod.client import RigpodClient
 from rigpod.config import RigpodConfig
 from rigpod.errors import RigpodError
+from rigpod.validation import describe_validation_errors, summarize
 
 MCP_INSTRUCTIONS = """\
 rigpod manages GPU and CPU pods on a local Linux host via Docker.
@@ -25,7 +27,7 @@ Recommended workflow:
    - Pass `gpuShared: true` only when intentionally sharing a GPU across multiple pods (VRAM is not hard-capped per pod).
    - Pass `queueIfBusy: true` to enqueue the pod in FIFO order when the GPU is busy.
    - Pass `autoStopAfterMinutes` to automatically stop idle/forgotten pods and release the GPU.
-   - Pass `enableSsh: true` / `enableJupyter: true` to expose SSH (port 22) or Jupyter (port 8888) on loopback with tunnel hints.
+   - Pass `enableSsh: true` / `enableJupyter: true` to expose SSH (port 22) or Jupyter (port 8888) on loopback with tunnel hints. For the Jupyter sign-in link, ask the user to run `rigpod jupyter <pod>` on the GPU host.
    - Poll `get-pod` until `status` is `RUNNING` and `gpuHealthy` is `true`.
 3. Use `exec-pod` for short setup/inspection commands (argv array, no shell, max 25s).
 4. Use `start-process`, `get-process`, `list-processes`, and `stop-process` for long-running GPU training/inference jobs (they survive service restarts and stop cleanly by process group).
@@ -38,6 +40,20 @@ def _format_result(data: Any) -> str:
     return json.dumps(data, indent=2, sort_keys=False)
 
 
+class _RigpodMCPServer(MCPServer):
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        """Call a tool. The SDK's argument errors quote the rejected value, so replace them."""
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolError as exc:
+            cause = exc.__cause__
+            if not isinstance(cause, ValidationError):
+                raise
+            schema = next(t.input_schema for t in await self.list_tools() if t.name == name)
+            errors = describe_validation_errors(cause.errors(), schema.get("properties", {}))
+        raise ToolError(f"[validation_error] {summarize(errors)}")
+
+
 def build_mcp_server(
     client: RigpodClient | None = None,
     *,
@@ -46,7 +62,10 @@ def build_mcp_server(
     cfg = config or RigpodConfig.load()
     api = client or RigpodClient(cfg.socket_path)
 
-    server = MCPServer(
+    # Tool annotations are advisory hints that clients may use to ask for approval. Anything that can
+    # run caller-chosen code, or discard or overwrite state, is marked destructive; anything whose
+    # containers can reach the network is marked open-world.
+    server = _RigpodMCPServer(
         name="rigpod",
         version=__version__,
         instructions=MCP_INSTRUCTIONS,
@@ -93,12 +112,13 @@ def build_mcp_server(
             "Provide `image` and/or a saved `templateId`. Supports `gpuShared`, `autoStopAfterMinutes`, "
             "`enableSsh`, `enableJupyter`, shared `volumes` (`[{volumeId, mountPath, readOnly}]`), "
             "`secretNames`, and `registryId`. Returns immediately in PROVISIONING or QUEUED state; "
-            "poll `get-pod` for progress and RUNNING status."
+            "poll `get-pod` for progress and RUNNING status. `secretNames` replaces the template's list (`[]` for none) "
+            "and is required when `image` differs from a template that attaches secrets."
         ),
         annotations=ToolAnnotations(
             title="Create Pod",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=False,
             open_world_hint=True,
         ),
@@ -195,12 +215,13 @@ def build_mcp_server(
         description=(
             "Update a pod's configuration. Live fields (`name`, `autoStopAfterMinutes`, `clearAutoStop`) apply immediately. "
             "Container-spec changes (`image`, `env`, `ports`, `gpuCount`, `gpuShared`, `volumes`, `secretNames`, etc.) "
-            "require `recreate: true` (loses container-disk changes while preserving `/workspace` and shared volumes)."
+            "require `recreate: true` (loses container-disk changes while preserving `/workspace` and shared volumes). "
+            "Changing `image` on a pod with secrets also requires `secretNames`, to confirm which ones the new image receives."
         ),
         annotations=ToolAnnotations(
             title="Update Pod",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=False,
             open_world_hint=True,
         ),
@@ -273,9 +294,9 @@ def build_mcp_server(
         annotations=ToolAnnotations(
             title="Start Pod",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=True,
-            open_world_hint=False,
+            open_world_hint=True,
         ),
     )
     async def start_pod(
@@ -301,7 +322,7 @@ def build_mcp_server(
         annotations=ToolAnnotations(
             title="Stop Pod",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=True,
             open_world_hint=False,
         ),
@@ -341,9 +362,9 @@ def build_mcp_server(
         annotations=ToolAnnotations(
             title="Exec Command in Pod",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=False,
-            open_world_hint=False,
+            open_world_hint=True,
         ),
     )
     async def exec_pod(
@@ -394,9 +415,9 @@ def build_mcp_server(
         annotations=ToolAnnotations(
             title="Start Long Process",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=False,
-            open_world_hint=False,
+            open_world_hint=True,
         ),
     )
     async def start_process(
@@ -647,11 +668,15 @@ def build_mcp_server(
 
     @server.tool(
         name="create-secret",
-        description="Create or update a named secret encrypted at rest. Attach secrets to pods via `secretNames`. Secret values are never returned in any read response.",
+        description=(
+            "Create or update a named secret encrypted at rest (an existing value is overwritten). The value passes "
+            "through this conversation, so prefer asking the user to run `rigpod secrets set NAME` on the GPU host, "
+            "which prompts privately. Attach secrets via `secretNames`; values are never returned."
+        ),
         annotations=ToolAnnotations(
             title="Create or Update Secret",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=True,
             open_world_hint=False,
         ),
@@ -698,7 +723,11 @@ def build_mcp_server(
 
     @server.tool(
         name="create-registry",
-        description="Save private container registry credentials (encrypted at rest) for pulling private images without modifying host Docker config. Passwords are never returned.",
+        description=(
+            "Save private container registry credentials (encrypted at rest) for pulling private images. The password "
+            "passes through this conversation, so prefer asking the user to run `rigpod registries add` on the GPU "
+            "host, which prompts privately. Passwords are never returned."
+        ),
         annotations=ToolAnnotations(
             title="Create Registry Credential",
             read_only_hint=False,
@@ -763,7 +792,7 @@ def build_mcp_server(
         annotations=ToolAnnotations(
             title="Create Serverless Endpoint",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=False,
             open_world_hint=True,
         ),
@@ -860,11 +889,11 @@ def build_mcp_server(
 
     @server.tool(
         name="update-endpoint",
-        description="Update a serverless endpoint's scaling limits, timeouts, image/env, or reset UNHEALTHY state. Spec changes bump configVersion and drain/replace workers cleanly.",
+        description="Update a serverless endpoint's scaling limits, timeouts, image/env, or reset UNHEALTHY state. Spec changes bump configVersion and drain/replace workers cleanly. Changing `image` on an endpoint with secrets also requires `secretNames`, to confirm which ones the new image receives.",
         annotations=ToolAnnotations(
             title="Update Serverless Endpoint",
             read_only_hint=False,
-            destructive_hint=False,
+            destructive_hint=True,
             idempotent_hint=False,
             open_world_hint=True,
         ),
@@ -941,7 +970,7 @@ def build_mcp_server(
             read_only_hint=False,
             destructive_hint=False,
             idempotent_hint=False,
-            open_world_hint=False,
+            open_world_hint=True,
         ),
     )
     async def run_job(

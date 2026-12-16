@@ -9,6 +9,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# Helper containers mount user data, so the image is pinned to reviewed content, not just a tag.
+DEFAULT_HELPER_IMAGE = (
+    "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
+)
+
 
 @dataclass(frozen=True)
 class ExtraMount:
@@ -57,7 +62,9 @@ class RigpodConfig:
     no_new_privileges: bool = False
     min_free_disk_gb: float = 5.0
     reconcile_interval_seconds: float = 10.0
-    helper_image: str = "alpine:3.20"
+    helper_image: str = DEFAULT_HELPER_IMAGE
+    # Docker's client config can hold proxy URLs with passwords, which Docker would copy into pods.
+    inject_docker_proxy: bool = False
     gpu_probe_timeout_seconds: int = 15
     default_ssh_public_key: str | None = None
     serverless_bridge_name: str = "rigpod0"
@@ -101,8 +108,6 @@ class RigpodConfig:
         os.chmod(self.workspaces_dir, 0o700)
         self.volumes_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.volumes_dir, 0o700)
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.socket_path.parent, 0o700)
 
     @classmethod
     def load(cls, config_path: Path | None = None) -> RigpodConfig:
@@ -162,7 +167,7 @@ class RigpodConfig:
             or _get("reconcile_interval_seconds", 10.0)
         )
         helper_image = str(
-            os.environ.get("RIGPOD_HELPER_IMAGE") or _get("helper_image", "alpine:3.20")
+            os.environ.get("RIGPOD_HELPER_IMAGE") or _get("helper_image", DEFAULT_HELPER_IMAGE)
         )
         default_ssh_pub = os.environ.get("RIGPOD_SSH_PUBLIC_KEY") or _get(
             "default_ssh_public_key", None
@@ -206,6 +211,7 @@ class RigpodConfig:
             min_free_disk_gb=min_free_disk_gb,
             reconcile_interval_seconds=reconcile_interval,
             helper_image=helper_image,
+            inject_docker_proxy=bool(_get("inject_docker_proxy", False)),
             default_ssh_public_key=str(default_ssh_pub) if default_ssh_pub else None,
             serverless_bridge_name=sl_bridge,
             serverless_network_name=sl_net,

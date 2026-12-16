@@ -21,8 +21,11 @@ description: Run GPU pods and training/inference jobs on your local Linux GPU ma
    - Use `queueIfBusy: true` to queue the pod in FIFO order if the GPU is currently busy; it starts automatically as soon as capacity frees up.
    - Set `autoStopAfterMinutes` on exploratory or training pods so forgotten pods release the GPU automatically.
    - Attach persistent datasets or HuggingFace/model caches with `volumes: [{"volumeId": "...", "mountPath": "/data", "readOnly": false}]`.
-   - Inject stored credentials cleanly with `secretNames: ["HF_TOKEN", "WANDB_API_KEY"]` instead of hardcoding tokens in commands.
-   - Use `enableSsh: true` and/or `enableJupyter: true` when interactive SSH or JupyterLab access is needed; check `accessInfo` in `get-pod` for the SSH jump command or Jupyter URL + tunnel.
+   - Inject stored credentials with `secretNames: ["HF_TOKEN", "WANDB_API_KEY"]` instead of hardcoding tokens in commands.
+   - `secretNames` replaces the template's list, and `[]` means none. If you use a different `image` than a template that has secrets, you must pass it. Ask the user which secrets the new image may have; don't just repeat the old list.
+   - Template `env` values are always passed on, even to a different image.
+   - Use `enableSsh: true` and/or `enableJupyter: true` when interactive SSH or JupyterLab access is needed; check `accessInfo` in `get-pod` for the SSH jump command or Jupyter tunnel. If several SSH keys exist on the server, ask the user which one to pass as `sshPublicKey`.
+   - The Jupyter address in `accessInfo` has no token. Have the user run `rigpod jupyter <pod>` on the GPU server to get the sign-in link, so the token stays out of this conversation.
    - Pass a `requestKey` when retrying creation so retries never allocate duplicate pods.
    - `create-pod` returns immediately in `PROVISIONING` or `QUEUED` state. Poll `get-pod` until `status` is `RUNNING` and `gpuHealthy` is `true`.
 
@@ -37,10 +40,16 @@ description: Run GPU pods and training/inference jobs on your local Linux GPU ma
    - Stop jobs cleanly with `stop-process` (`TERM` → grace → `KILL` across the whole process group).
 
 5. **Update, fetch results, and clean up**
-   - Use `update-pod` to rename a pod or adjust/clear `autoStopAfterMinutes` live. Container-spec changes (`image`, `env`, `ports`, `volumes`, `gpuCount`) require `recreate: true` (preserves `/workspace` and shared volumes; resets container disk).
+   - Use `update-pod` to rename a pod or adjust/clear `autoStopAfterMinutes` live. Container-spec changes (`image`, `env`, `ports`, `volumes`, `gpuCount`, `secretNames`) require `recreate: true`, which keeps `/workspace` and shared volumes but **discards everything else on the container disk**. Changing `image` on a pod with secrets also requires `secretNames`.
    - Before deleting a pod, fetch any needed files from `/workspace` (via `exec-pod` for small text/JSON or `rigpod cp <pod>:/workspace/... <local>` for binary checkpoints).
    - `stop-pod` releases the GPU (and promotes queued pods) while keeping the container disk and `/workspace` intact.
    - `delete-pod` permanently removes the container AND `/workspace` (shared volumes are NOT deleted). Always confirm results are saved first.
+
+## Handling Credentials
+
+- Don't ask the user to paste a secret or password into the conversation. Have them run `rigpod secrets set NAME` or `rigpod registries add` on the GPU server, which prompts privately, then refer to it by name.
+- Don't put credentials in `env`, commands, or job inputs. Job inputs and outputs are stored unencrypted.
+- Don't print environment variables of a pod that has secrets.
 
 ## Using the Server From Outside the Local Network
 

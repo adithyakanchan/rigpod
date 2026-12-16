@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import logging
 import os
 from pathlib import Path
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
+
+from rigpod.errors import RigpodError
+
+logger = logging.getLogger(__name__)
+
+# Marks values encrypted in columns that older versions stored as plaintext.
+_SEALED_PREFIX = "enc:v1:"
+_FINGERPRINT_PREFIX = "hmac-sha256:"
 
 
 class SecretBox:
@@ -13,7 +25,9 @@ class SecretBox:
 
     def __init__(self, key_path: Path) -> None:
         self.key_path = key_path
-        self._fernet = Fernet(self._load_or_create_key())
+        key = self._load_or_create_key()
+        self._fernet = Fernet(key)
+        self._fingerprint_key = hmac.digest(key, b"rigpod request fingerprint v1", "sha256")
 
     def _load_or_create_key(self) -> bytes:
         self.key_path.parent.mkdir(parents=True, exist_ok=True)
@@ -41,3 +55,44 @@ class SecretBox:
 
     def decrypt(self, ciphertext: str) -> str:
         return self._fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
+
+    def seal(self, plaintext: str) -> str:
+        """Encrypt a value for a column that may also hold plaintext from an older version."""
+        return _SEALED_PREFIX + self.encrypt(plaintext)
+
+    def unseal(self, stored: str) -> str:
+        if not stored.startswith(_SEALED_PREFIX):
+            return stored
+        try:
+            return self.decrypt(stored.removeprefix(_SEALED_PREFIX))
+        except InvalidToken as exc:
+            raise RigpodError(
+                f"Stored credentials cannot be decrypted with {self.key_path}. "
+                "Restore the original master key, or recreate the affected resource.",
+                code="decryption_failed",
+            ) from exc
+
+    def ensure_sealed(self, stored: str) -> str:
+        return stored if stored.startswith(_SEALED_PREFIX) else self.seal(stored)
+
+    def seal_env(self, env: dict[str, str]) -> str:
+        return self.seal(json.dumps(env)) if env else "{}"
+
+    def unseal_env(self, stored: str | None) -> dict[str, str]:
+        return json.loads(self.unseal(stored or "{}"))
+
+    def unseal_env_for_display(self, stored: str | None) -> dict[str, str]:
+        """Like `unseal_env`, but empty if the master key was lost, so listing and stopping work."""
+        try:
+            return self.unseal_env(stored)
+        except RigpodError as exc:
+            logger.warning("%s", exc.message)
+            return {}
+
+    def fingerprint(self, text: str) -> str:
+        """Keyed digest, so a stored fingerprint cannot be used to guess the credentials in it."""
+        digest = hmac.new(self._fingerprint_key, text.encode("utf-8"), hashlib.sha256)
+        return _FINGERPRINT_PREFIX + digest.hexdigest()
+
+    def ensure_fingerprint(self, stored: str) -> str:
+        return stored if stored.startswith(_FINGERPRINT_PREFIX) else self.fingerprint(stored)
