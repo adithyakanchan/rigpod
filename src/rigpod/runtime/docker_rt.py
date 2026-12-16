@@ -39,6 +39,7 @@ MANAGED_LABEL = "rigpod.managed"
 POD_ID_LABEL = "rigpod.pod_id"
 WORKER_ID_LABEL = "rigpod.worker_id"
 ENDPOINT_ID_LABEL = "rigpod.endpoint_id"
+INSTANCE_ID_LABEL = "rigpod.instance_id"
 KEEP_ALIVE_CMD = [
     "sh",
     "-c",
@@ -257,6 +258,7 @@ def _container_to_state(
         pod_id=labels.get(POD_ID_LABEL),
         worker_id=labels.get(WORKER_ID_LABEL),
         endpoint_id=labels.get(ENDPOINT_ID_LABEL),
+        instance_id=labels.get(INSTANCE_ID_LABEL),
         container_ip=container_ip,
         status=status,
         running=running,
@@ -490,6 +492,7 @@ class DockerRuntime:
             "labels": {
                 MANAGED_LABEL: "true",
                 POD_ID_LABEL: spec.pod_id,
+                **({INSTANCE_ID_LABEL: spec.instance_id} if spec.instance_id else {}),
             },
             "detach": True,
         }
@@ -525,8 +528,11 @@ class DockerRuntime:
         bridge_name: str,
         subnet: str,
         gateway: str,
-    ) -> str:
-        """Create or validate the rigpod-managed Docker bridge network (fixed bridge name, ICC disabled)."""
+    ) -> tuple[str, bool]:
+        """Create or validate the rigpod-managed Docker bridge network.
+
+        Returns (gateway_ip, recreated_bool).
+        """
         client = self._get_client()
         try:
             net = client.networks.get(network_name)
@@ -544,13 +550,13 @@ class DockerRuntime:
                 and opts.get("com.docker.network.bridge.name") == bridge_name
                 and opts.get("com.docker.network.bridge.enable_icc") == "false"
             ):
-                return gateway
+                return gateway, False
             # Validate existing network if owned by rigpod; if misconfigured and empty, recreate
             labels = attrs.get("Labels") or {}
             if labels.get(MANAGED_LABEL) == "true" and not (attrs.get("Containers") or {}):
                 net.remove()
             elif cur_gw:
-                return str(cur_gw)
+                return str(cur_gw), False
         except NotFound:
             pass
 
@@ -569,7 +575,7 @@ class DockerRuntime:
             )
             net.reload()
             ipam_cfgs = ((net.attrs or {}).get("IPAM") or {}).get("Config") or []
-            return str(ipam_cfgs[0].get("Gateway") if ipam_cfgs else gateway)
+            return str(ipam_cfgs[0].get("Gateway") if ipam_cfgs else gateway), True
         except APIError as exc:
             raise RigpodError(
                 f"Failed to create serverless Docker bridge network {network_name!r} "
@@ -644,6 +650,7 @@ class DockerRuntime:
                 MANAGED_LABEL: "true",
                 WORKER_ID_LABEL: spec.worker_id,
                 ENDPOINT_ID_LABEL: spec.endpoint_id,
+                **({INSTANCE_ID_LABEL: spec.instance_id} if spec.instance_id else {}),
             },
             "detach": True,
         }
@@ -1435,6 +1442,7 @@ exit 127
                 pod_id = attrs.get(POD_ID_LABEL)
                 worker_id = attrs.get(WORKER_ID_LABEL)
                 endpoint_id = attrs.get(ENDPOINT_ID_LABEL)
+                instance_id = attrs.get(INSTANCE_ID_LABEL)
                 ec_raw = attrs.get("exitCode")
                 ec = int(ec_raw) if ec_raw is not None and str(ec_raw).lstrip("-").isdigit() else None
                 yield ContainerEvent(
@@ -1444,6 +1452,7 @@ exit 127
                     exit_code=ec,
                     worker_id=worker_id,
                     endpoint_id=endpoint_id,
+                    instance_id=instance_id,
                 )
         finally:
             try:

@@ -86,6 +86,7 @@ class ServerlessManager:
         secret_box: SecretBox,
         on_gpu_freed: Callable[[], Awaitable[None]] | None = None,
         start_callback_server: bool = True,
+        gpu_alloc_lock: asyncio.Lock | None = None,
     ) -> None:
         self.config = config
         self.db = db
@@ -94,6 +95,7 @@ class ServerlessManager:
         self.secret_box = secret_box
         self._on_gpu_freed = on_gpu_freed
         self._start_callback_server_enabled = start_callback_server
+        self._gpu_alloc_lock = gpu_alloc_lock or asyncio.Lock()
 
         # In-memory coordination (heartbeats stay off SQLite hot path!)
         self._heartbeats: dict[str, float] = {}  # worker_id -> monotonic timestamp
@@ -231,8 +233,8 @@ class ServerlessManager:
     # Bridge network & callback server management
     # ------------------------------------------------------------------
 
-    async def ensure_bridge_network(self) -> str:
-        gw = await asyncio.to_thread(
+    async def ensure_bridge_network(self) -> tuple[str, bool]:
+        gw, recreated = await asyncio.to_thread(
             self.runtime.ensure_serverless_network,
             network_name=self.config.serverless_network_name,
             bridge_name=self.config.serverless_bridge_name,
@@ -240,14 +242,23 @@ class ServerlessManager:
             gateway=self.config.serverless_gateway,
         )
         self._callback_gateway_ip = gw
-        return gw
+        return gw, recreated
 
     async def ensure_sdk_callback_ready(self, preferred_image: str | None = None) -> tuple[str, int]:
         """Ensure the managed bridge network and callback ASGI server are running & reachable."""
-        gw = await self.ensure_bridge_network()
+        gw, recreated = await self.ensure_bridge_network()
         port = self.config.serverless_callback_port
         if not self._start_callback_server_enabled:
+            if recreated:
+                self._bridge_verified = False
             return gw, port
+
+        if recreated and self._callback_server is not None:
+            # Bridge interface was recreated (e.g. after `docker network prune`) -> rebind & re-verify!
+            logger.info("Serverless bridge was recreated; rebinding callback server on %s:%s", gw, port)
+            await self._callback_server.stop()
+            self._callback_server = None
+            self._bridge_verified = False
 
         if self._callback_server is None:
             from rigpod.worker_callback import WorkerCallbackServer
@@ -868,6 +879,32 @@ class ServerlessManager:
         self, ep_by_id: dict[str, dict[str, Any]], now: datetime
     ) -> None:
         live_workers = self.db.list_workers(live_only=True)
+        live_worker_ids = {w["id"] for w in live_workers}
+
+        # Check managed Docker containers once (also sweeps orphaned worker containers!)
+        try:
+            managed = await asyncio.to_thread(self.runtime.list_managed_containers)
+            by_cid = {c.container_id: c for c in managed}
+            for c in managed:
+                if (
+                    c.worker_id
+                    and c.instance_id == self.config.instance_id
+                    and c.worker_id not in live_worker_ids
+                    and c.worker_id not in self._stopping_workers
+                    and c.worker_id not in self._worker_tasks
+                ):
+                    logger.warning(
+                        "Sweeping orphaned serverless worker container %s (%s)",
+                        c.worker_id,
+                        c.container_id,
+                    )
+                    try:
+                        await asyncio.to_thread(self.runtime.remove_container, c.container_id, True)
+                    except Exception as exc:
+                        logger.warning("Failed removing orphan worker %s: %s", c.container_id, exc)
+        except Exception:
+            by_cid = None  # Docker unreachable -> NEVER release GPUs!
+
         if not live_workers:
             return
 
@@ -876,13 +913,6 @@ class ServerlessManager:
         for w in live_workers:
             if w["status"] not in (WorkerStatus.DRAINING.value, WorkerStatus.UNCERTAIN.value):
                 live_by_ep[w["endpoint_id"]] = live_by_ep.get(w["endpoint_id"], 0) + 1
-
-        # Check managed Docker containers once
-        try:
-            managed = await asyncio.to_thread(self.runtime.list_managed_containers)
-            by_cid = {c.container_id: c for c in managed}
-        except Exception:
-            by_cid = None  # Docker unreachable -> NEVER release GPUs!
 
         for w in live_workers:
             wid = w["id"]
@@ -1047,43 +1077,44 @@ class ServerlessManager:
             if ep["worker_mode"] == WorkerMode.SDK.value:
                 gw_ip, cb_port = await self.ensure_sdk_callback_ready(preferred_image=image)
             else:
-                gw_ip = await self.ensure_bridge_network()
+                gw_ip, _recreated = await self.ensure_bridge_network()
                 cb_port = self.config.serverless_callback_port
         except Exception as exc:
             self._record_endpoint_startup_failure(eid, str(exc))
             return False
 
-        # 3. Try atomic GPU reservation; if busy, preempt idle workers from other endpoints first!
+        # 3. Atomic preemption + GPU reservation serialized under shared `_gpu_alloc_lock`!
         worker_id = f"wrk-{uuid.uuid4().hex[:10]}"
         raw_token = py_secrets.token_urlsafe(32)
         token_hash = _hash_token(raw_token)
 
-        wrow = self.db.create_worker_with_reservation(
-            worker_id=worker_id,
-            endpoint_id=eid,
-            config_version=int(ep["config_version"]),
-            gpu_count=gpu_count,
-            gpu_shared=gpu_shared,
-            available_gpu_uuids=available_gpu_uuids,
-            token_hash=token_hash,
-        )
-        if wrow is None and gpu_count > 0:
-            evicted = await self.preempt_idle_workers_if_needed(
-                needed_gpu_count=gpu_count,
+        async with self._gpu_alloc_lock:
+            wrow = self.db.create_worker_with_reservation(
+                worker_id=worker_id,
+                endpoint_id=eid,
+                config_version=int(ep["config_version"]),
+                gpu_count=gpu_count,
                 gpu_shared=gpu_shared,
                 available_gpu_uuids=available_gpu_uuids,
-                exclude_endpoint_id=eid,
+                token_hash=token_hash,
             )
-            if evicted > 0:
-                wrow = self.db.create_worker_with_reservation(
-                    worker_id=worker_id,
-                    endpoint_id=eid,
-                    config_version=int(ep["config_version"]),
-                    gpu_count=gpu_count,
+            if wrow is None and gpu_count > 0:
+                evicted = await self.preempt_idle_workers_if_needed(
+                    needed_gpu_count=gpu_count,
                     gpu_shared=gpu_shared,
                     available_gpu_uuids=available_gpu_uuids,
-                    token_hash=token_hash,
+                    exclude_endpoint_id=eid,
                 )
+                if evicted > 0:
+                    wrow = self.db.create_worker_with_reservation(
+                        worker_id=worker_id,
+                        endpoint_id=eid,
+                        config_version=int(ep["config_version"]),
+                        gpu_count=gpu_count,
+                        gpu_shared=gpu_shared,
+                        available_gpu_uuids=available_gpu_uuids,
+                        token_hash=token_hash,
+                    )
         if wrow is None:
             return False
 
@@ -1215,6 +1246,7 @@ class ServerlessManager:
             workdir=ep["workdir"],
             env=env,
             shared_volumes=shared_binds,
+            instance_id=self.config.instance_id,
         )
 
     # ------------------------------------------------------------------

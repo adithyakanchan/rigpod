@@ -146,6 +146,8 @@ class FakeRuntime:
         self.worker_container_ip: str = "172.30.240.10"
         self.bridge_reachable: bool = True
         self.network_ensured_count: int = 0
+        self.bridge_probe_count: int = 0
+        self.next_network_recreated: bool = False
         self._lock = threading.RLock()
 
     def info(self) -> RuntimeInfo:
@@ -231,6 +233,7 @@ class FakeRuntime:
             pod_id=(fc.spec.pod_id if (fc.managed and not is_worker) else None),
             worker_id=(fc.spec.worker_id if (fc.managed and is_worker) else None),
             endpoint_id=(fc.spec.endpoint_id if (fc.managed and is_worker) else None),
+            instance_id=fc.spec.instance_id,
             container_ip=fc.container_ip,
             status=fc.status,
             running=fc.running,
@@ -248,9 +251,11 @@ class FakeRuntime:
         bridge_name: str,
         subnet: str,
         gateway: str,
-    ) -> str:
+    ) -> tuple[str, bool]:
         self.network_ensured_count += 1
-        return gateway
+        recreated = self.next_network_recreated
+        self.next_network_recreated = False
+        return gateway, recreated
 
     def create_and_start_worker_container(
         self, spec: WorkerContainerSpec
@@ -279,6 +284,7 @@ class FakeRuntime:
         port: int,
         preferred_image: str | None = None,
     ) -> tuple[bool, str]:
+        self.bridge_probe_count += 1
         if self.bridge_reachable:
             return True, f"Fake bridge reachable at {gateway_ip}:{port}"
         return False, "Fake bridge unreachable"

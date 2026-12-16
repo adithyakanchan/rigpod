@@ -2,6 +2,16 @@
 
 All notable changes to `rigpod` will be documented in this file.
 
+## [0.2.1] - 2026-12-16
+
+### Fixed
+- **Orphan container sweep (instance-scoped)**: reconcilers now tag containers with a stable per-`data_root` `rigpod.instance_id` label and remove orphaned `rigpod.pod_id` and `rigpod.worker_id` Docker containers belonging to the same instance, while safely ignoring containers from other `rigpod` instances sharing the Docker daemon.
+- **Preemption-to-reservation race**: serialized idle-worker GPU preemption and GPU reservation across pod creation, pod start, and worker spawning with a shared `asyncio.Lock`.
+- **Bridge recreation recovery**: `ensure_serverless_network()` now reports when the `rigpod0` bridge network was recreated (e.g., after `docker network prune`), prompting `ServerlessManager` to cleanly rebind `WorkerCallbackServer` and re-run the bridge reachability probe before spawning workers.
+
+### Added
+- Real worker SDK subprocess contract test (`tests/test_sdk_contract.py`) covering sync execution with progress updates, async generator streaming, `refresh_worker` drain/recycle, and async job cancellation against `WorkerCallbackServer` on loopback in CI.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

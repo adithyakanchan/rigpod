@@ -643,3 +643,114 @@ async def test_unresponsive_cancelled_worker_recycled_after_grace(
     await service.serverless.autoscale_once()
     assert len((await service.serverless.get_endpoint(ep.endpointId)).workers) == 0
     assert (await service.get_capacity()).freeGpuCount == 1
+
+
+async def test_orphan_pod_and_worker_containers_swept_by_reconciler(
+    service: RigpodService, fake_runtime: FakeRuntime
+):
+    """Same-instance orphans are swept, while containers from other rigpod instances are untouched."""
+    from dataclasses import replace
+
+    from rigpod.runtime.base import ContainerSpec, WorkerContainerSpec
+    from tests.fake_runtime import FakeContainer
+
+    # Inject an orphaned pod container belonging to THIS instance
+    pod_spec = ContainerSpec(
+        pod_id="pod-ghost-1",
+        container_name="rigpod-pod-ghost-1",
+        image="ubuntu:22.04",
+        gpu_uuids=[],
+        use_cdi=False,
+        workspace_host_path="/tmp/ghost",
+        workdir="/workspace",
+        shm_size_mb=64,
+        memory_limit_mb=None,
+        cpu_count=None,
+        pids_limit=100,
+        log_max_size="10m",
+        log_max_file="1",
+        no_new_privileges=False,
+        command=None,
+        keep_alive=True,
+        env={},
+        ports_spec=[],
+        port_bind_address="127.0.0.1",
+        instance_id=service.config.instance_id,
+    )
+    fake_runtime.containers["cid-orphan-pod"] = FakeContainer(
+        spec=pod_spec, container_id="cid-orphan-pod", managed=True
+    )
+    # Inject a pod container belonging to ANOTHER rigpod instance (must NOT be swept!)
+    fake_runtime.containers["cid-foreign-pod"] = FakeContainer(
+        spec=replace(pod_spec, pod_id="pod-other-1", instance_id="foreign-instance-99"),
+        container_id="cid-foreign-pod",
+        managed=True,
+    )
+
+    # Inject an orphaned worker container belonging to THIS instance
+    wrk_spec = WorkerContainerSpec(
+        worker_id="wrk-ghost-1",
+        endpoint_id="ep-ghost-1",
+        container_name="rigpod-wrk-ghost-1",
+        image="ubuntu:22.04",
+        gpu_uuids=[],
+        use_cdi=False,
+        network_name="rigpod-serverless",
+        shm_size_mb=64,
+        memory_limit_mb=None,
+        cpu_count=None,
+        pids_limit=100,
+        log_max_size="10m",
+        log_max_file="1",
+        instance_id=service.config.instance_id,
+    )
+    fake_runtime.containers["cid-orphan-wrk"] = FakeContainer(
+        spec=wrk_spec, container_id="cid-orphan-wrk", managed=True
+    )
+    # Inject a worker container belonging to ANOTHER rigpod instance (must NOT be swept!)
+    fake_runtime.containers["cid-foreign-wrk"] = FakeContainer(
+        spec=replace(wrk_spec, worker_id="wrk-other-1", instance_id="foreign-instance-99"),
+        container_id="cid-foreign-wrk",
+        managed=True,
+    )
+
+    await service.reconcile_once()
+    await service.serverless.autoscale_once()
+
+    assert "cid-orphan-pod" not in fake_runtime.containers
+    assert "cid-orphan-wrk" not in fake_runtime.containers
+    assert "cid-foreign-pod" in fake_runtime.containers
+    assert "cid-foreign-wrk" in fake_runtime.containers
+
+
+async def test_bridge_recreation_rebinds_callback_server_and_reprobes(
+    tmp_config: RigpodConfig, fake_runtime: FakeRuntime, fake_gpu: FakeGpuProvider
+):
+    """If `docker network prune` deleted the bridge, recreating it restarts WorkerCallbackServer & re-verifies reachability."""
+    tmp_config.serverless_gateway = "127.0.0.1"
+    tmp_config.serverless_callback_port = 0  # Ephemeral loopback port for test
+    db = StateDB(tmp_config.db_path)
+    svc = RigpodService(tmp_config, db, fake_runtime, fake_gpu, start_callback_server=True)
+    await svc.start()
+    try:
+        # First call binds callback server & probes reachability once
+        await svc.serverless.ensure_sdk_callback_ready()
+        first_srv = svc.serverless._callback_server
+        assert first_srv is not None
+        assert fake_runtime.bridge_probe_count == 1
+
+        # Second call without recreation reuses existing server & cached probe
+        await svc.serverless.ensure_sdk_callback_ready()
+        assert svc.serverless._callback_server is first_srv
+        assert fake_runtime.bridge_probe_count == 1
+
+        # Simulate `docker network prune` -> next ensure_serverless_network returns recreated=True!
+        fake_runtime.next_network_recreated = True
+        await svc.serverless.ensure_sdk_callback_ready()
+        assert svc.serverless._callback_server is not None
+        assert svc.serverless._callback_server is not first_srv
+        assert fake_runtime.bridge_probe_count == 2
+    finally:
+        await svc.stop()
+        db.close()
+

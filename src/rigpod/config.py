@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -87,6 +88,11 @@ class RigpodConfig:
     @property
     def master_key_path(self) -> Path:
         return self.data_root / ".master.key"
+
+    @property
+    def instance_id(self) -> str:
+        """Stable per-data-root fingerprint used to scope Docker orphan sweeping."""
+        return hashlib.sha256(str(self.data_root.resolve()).encode("utf-8")).hexdigest()[:16]
 
     def ensure_dirs(self) -> None:
         self.data_root.mkdir(parents=True, exist_ok=True)

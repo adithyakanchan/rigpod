@@ -49,6 +49,7 @@ class ContainerSpec:
     port_bind_address: str
     shared_volumes: list[VolumeBind] = field(default_factory=list)
     extra_mounts: list[ExtraMount] = field(default_factory=list)
+    instance_id: str | None = None
 
 
 @dataclass
@@ -73,6 +74,7 @@ class WorkerContainerSpec:
     workdir: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     shared_volumes: list[VolumeBind] = field(default_factory=list)
+    instance_id: str | None = None
 
 
 @dataclass
@@ -91,6 +93,7 @@ class ContainerState:
     worker_id: str | None = None
     endpoint_id: str | None = None
     container_ip: str | None = None
+    instance_id: str | None = None
 
 
 @dataclass
@@ -140,6 +143,7 @@ class ContainerEvent:
     exit_code: int | None = None
     worker_id: str | None = None
     endpoint_id: str | None = None
+    instance_id: str | None = None
 
 
 class ContainerRuntime(Protocol):
@@ -163,7 +167,7 @@ class ContainerRuntime(Protocol):
         bridge_name: str,
         subnet: str,
         gateway: str,
-    ) -> str: ...
+    ) -> tuple[str, bool]: ...
 
     def create_and_start_worker_container(
         self, spec: WorkerContainerSpec

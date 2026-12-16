@@ -105,6 +105,7 @@ class RigpodService:
         self.runtime = runtime
         self.gpu_provider = gpu_provider
         self.secret_box = SecretBox(config.master_key_path)
+        self._gpu_alloc_lock = asyncio.Lock()
         self.serverless = ServerlessManager(
             config=config,
             db=db,
@@ -113,6 +114,7 @@ class RigpodService:
             secret_box=self.secret_box,
             on_gpu_freed=self._drain_queue,
             start_callback_server=start_callback_server,
+            gpu_alloc_lock=self._gpu_alloc_lock,
         )
         self._bg_tasks: dict[str, asyncio.Task[None]] = {}
         self._lifecycle_busy: set[str] = set()
@@ -550,15 +552,6 @@ class RigpodService:
         raw_gpus = await asyncio.to_thread(self.gpu_provider.list_gpus)
         available_uuids = [g.uuid for g in raw_gpus]
 
-        # Preempt idle scale-to-zero serverless workers if needed so pods never wait on idle workers!
-        if gpu_count > 0:
-            await self.serverless.preempt_idle_workers_if_needed(
-                needed_gpu_count=gpu_count,
-                gpu_shared=gpu_shared,
-                available_gpu_uuids=available_uuids,
-                requested_gpu_ids=req.gpuIds,
-            )
-
         pod_id = f"pod-{uuid.uuid4().hex[:10]}"
         workspace_path = str(self.config.workspaces_dir / pod_id)
         fingerprint = (
@@ -567,37 +560,47 @@ class RigpodService:
             else None
         )
 
-        row, is_new = self.db.create_pod_with_reservation(
-            pod_id=pod_id,
-            name=req.name,
-            image=image,
-            gpu_count=gpu_count,
-            gpu_shared=gpu_shared,
-            queue_if_busy=req.queueIfBusy,
-            requested_gpu_ids=req.gpuIds,
-            available_gpu_uuids=available_uuids,
-            workdir=workdir,
-            workspace_path=workspace_path,
-            shm_size_mb=shm_size_mb,
-            memory_limit_mb=memory_limit_mb,
-            cpu_count=cpu_count,
-            keep_alive=keep_alive,
-            command=command,
-            env=merged_env,
-            ports_spec=merged_ports,
-            enable_ssh=enable_ssh,
-            ssh_public_key=ssh_public_key,
-            enable_jupyter=enable_jupyter,
-            jupyter_token=jupyter_token,
-            auto_stop_minutes=auto_stop_minutes,
-            volumes_json=json.dumps(volumes_resolved),
-            secret_names=secret_names,
-            registry_id=registry_id,
-            template_id=tmpl["id"] if tmpl else None,
-            warnings=[],
-            request_key=req.requestKey,
-            request_fingerprint=fingerprint,
-        )
+        # Serialize idle-worker preemption + pod GPU reservation under `_gpu_alloc_lock` (zero handoff race!)
+        async with self._gpu_alloc_lock:
+            if gpu_count > 0:
+                await self.serverless.preempt_idle_workers_if_needed(
+                    needed_gpu_count=gpu_count,
+                    gpu_shared=gpu_shared,
+                    available_gpu_uuids=available_uuids,
+                    requested_gpu_ids=req.gpuIds,
+                )
+
+            row, is_new = self.db.create_pod_with_reservation(
+                pod_id=pod_id,
+                name=req.name,
+                image=image,
+                gpu_count=gpu_count,
+                gpu_shared=gpu_shared,
+                queue_if_busy=req.queueIfBusy,
+                requested_gpu_ids=req.gpuIds,
+                available_gpu_uuids=available_uuids,
+                workdir=workdir,
+                workspace_path=workspace_path,
+                shm_size_mb=shm_size_mb,
+                memory_limit_mb=memory_limit_mb,
+                cpu_count=cpu_count,
+                keep_alive=keep_alive,
+                command=command,
+                env=merged_env,
+                ports_spec=merged_ports,
+                enable_ssh=enable_ssh,
+                ssh_public_key=ssh_public_key,
+                enable_jupyter=enable_jupyter,
+                jupyter_token=jupyter_token,
+                auto_stop_minutes=auto_stop_minutes,
+                volumes_json=json.dumps(volumes_resolved),
+                secret_names=secret_names,
+                registry_id=registry_id,
+                template_id=tmpl["id"] if tmpl else None,
+                warnings=[],
+                request_key=req.requestKey,
+                request_fingerprint=fingerprint,
+            )
 
         if not is_new:
             return self._row_to_pod(row)
@@ -804,6 +807,7 @@ class RigpodService:
             port_bind_address=self.config.port_bind_address,
             shared_volumes=shared_binds,
             extra_mounts=self.config.extra_mounts,
+            instance_id=self.config.instance_id,
         )
 
     async def list_pods(self, status: str | None = None) -> list[PodResponse]:
@@ -985,72 +989,76 @@ class RigpodService:
         raw_gpus = await asyncio.to_thread(self.gpu_provider.list_gpus)
         available_uuids = [g.uuid for g in raw_gpus]
 
-        # Preempt idle scale-to-zero serverless workers BEFORE checking GPU availability!
-        if int(row["gpu_count"]) > 0:
-            target_gpu_ids = req.gpuIds if req.gpuIds is not None else (prev_gpu_ids if not must_recreate and prev_gpu_ids else None)
-            await self.serverless.preempt_idle_workers_if_needed(
-                needed_gpu_count=int(row["gpu_count"]),
-                gpu_shared=effective_shared,
-                available_gpu_uuids=available_uuids,
-                requested_gpu_ids=target_gpu_ids,
-            )
+        # Serialize idle-worker preemption + GPU availability check + reservation under `_gpu_alloc_lock`
+        async with self._gpu_alloc_lock:
+            if int(row["gpu_count"]) > 0:
+                target_gpu_ids = (
+                    req.gpuIds
+                    if req.gpuIds is not None
+                    else (prev_gpu_ids if not must_recreate and prev_gpu_ids else None)
+                )
+                await self.serverless.preempt_idle_workers_if_needed(
+                    needed_gpu_count=int(row["gpu_count"]),
+                    gpu_shared=effective_shared,
+                    available_gpu_uuids=available_uuids,
+                    requested_gpu_ids=target_gpu_ids,
+                )
 
-        # Check if previously bound GPUs are incompatible with reusing existing container
-        if not must_recreate and row["gpu_count"] > 0 and prev_gpu_ids:
-            allocs = self.db.get_gpu_allocations()
-            prev_blocked = False
-            for u in prev_gpu_ids:
-                if u not in available_uuids:
-                    prev_blocked = True
-                    break
-                others = [
-                    (ot, oid, sh)
-                    for ot, oid, sh in allocs.get(u, [])
-                    if not (ot == "pod" and oid == pid)
-                ]
-                if others and (not effective_shared or any(not sh for _, _, sh in others)):
-                    prev_blocked = True
-                    break
-            if prev_blocked:
-                # Check if another GPU could be used (which would require recreate)
-                other_eligible = []
-                for u in available_uuids:
+            # Check if previously bound GPUs are incompatible with reusing existing container
+            if not must_recreate and row["gpu_count"] > 0 and prev_gpu_ids:
+                allocs = self.db.get_gpu_allocations()
+                prev_blocked = False
+                for u in prev_gpu_ids:
+                    if u not in available_uuids:
+                        prev_blocked = True
+                        break
                     others = [
                         (ot, oid, sh)
                         for ot, oid, sh in allocs.get(u, [])
                         if not (ot == "pod" and oid == pid)
                     ]
-                    if not others or (effective_shared and all(sh for _, _, sh in others)):
-                        other_eligible.append(u)
-                if len(other_eligible) >= row["gpu_count"]:
-                    must_recreate = True
-                elif not req.queueIfBusy:
-                    raise InsufficientResourcesError(
-                        f"Cannot start pod {pid!r}: its GPU(s) are busy and no other GPU is eligible."
-                    )
+                    if others and (not effective_shared or any(not sh for _, _, sh in others)):
+                        prev_blocked = True
+                        break
+                if prev_blocked:
+                    other_eligible = []
+                    for u in available_uuids:
+                        others = [
+                            (ot, oid, sh)
+                            for ot, oid, sh in allocs.get(u, [])
+                            if not (ot == "pod" and oid == pid)
+                        ]
+                        if not others or (effective_shared and all(sh for _, _, sh in others)):
+                            other_eligible.append(u)
+                    if len(other_eligible) >= row["gpu_count"]:
+                        must_recreate = True
+                    elif not req.queueIfBusy:
+                        raise InsufficientResourcesError(
+                            f"Cannot start pod {pid!r}: its GPU(s) are busy and no other GPU is eligible."
+                        )
 
-        if must_recreate and not req.recreateIfMissing:
-            reason = (
-                "its container no longer exists in Docker"
-                if c_state is None
-                else "re-binding to different GPU(s) requires recreating the container"
-            )
-            raise ConflictError(
-                f"Cannot start pod {pid!r} without recreating the container ({reason}), "
-                f"which would lose changes on the container disk (/workspace is preserved). "
-                f"Pass recreateIfMissing=true to confirm recreation.",
-                details={"requiresRecreate": True},
-            )
+            if must_recreate and not req.recreateIfMissing:
+                reason = (
+                    "its container no longer exists in Docker"
+                    if c_state is None
+                    else "re-binding to different GPU(s) requires recreating the container"
+                )
+                raise ConflictError(
+                    f"Cannot start pod {pid!r} without recreating the container ({reason}), "
+                    f"which would lose changes on the container disk (/workspace is preserved). "
+                    f"Pass recreateIfMissing=true to confirm recreation.",
+                    details={"requiresRecreate": True},
+                )
 
-        assigned_uuids, was_queued = self.db.reserve_gpus_for_existing_pod(
-            pod_id=pid,
-            gpu_count=row["gpu_count"],
-            gpu_shared=effective_shared,
-            preferred_gpu_ids=req.gpuIds,
-            available_gpu_uuids=available_uuids,
-            queue_if_busy=req.queueIfBusy,
-            strict_existing_gpus=(not must_recreate),
-        )
+            assigned_uuids, was_queued = self.db.reserve_gpus_for_existing_pod(
+                pod_id=pid,
+                gpu_count=row["gpu_count"],
+                gpu_shared=effective_shared,
+                preferred_gpu_ids=req.gpuIds,
+                available_gpu_uuids=available_uuids,
+                queue_if_busy=req.queueIfBusy,
+                strict_existing_gpus=(not must_recreate),
+            )
         if was_queued:
             qpos = self.db.get_queue_positions()
             return self._row_to_pod(self.db.get_pod(pid), queue_position=qpos.get(pid))
@@ -1653,6 +1661,29 @@ class RigpodService:
         gpus_freed = False
 
         pods = self.db.list_pods()
+        known_pod_ids = {r["id"] for r in pods}
+
+        # Sweep any orphaned pod containers belonging to THIS rigpod instance
+        # (scoped by instance_id so multiple rigpod instances or test runs on the
+        # same Docker daemon never remove each other's containers).
+        for c in pod_containers:
+            if (
+                c.pod_id
+                and c.instance_id == self.config.instance_id
+                and c.pod_id not in known_pod_ids
+                and c.pod_id not in self._lifecycle_busy
+                and c.pod_id not in self._bg_tasks
+            ):
+                logger.warning(
+                    "Sweeping orphaned pod container %s (pod_id=%s not in DB)",
+                    c.container_id,
+                    c.pod_id,
+                )
+                try:
+                    await asyncio.to_thread(self.runtime.remove_container, c.container_id, True)
+                except Exception as exc:
+                    logger.warning("Failed sweeping orphan pod container %s: %s", c.container_id, exc)
+
         for row in pods:
             pid = row["id"]
             status = PodStatus(row["status"])
@@ -1788,6 +1819,8 @@ class RigpodService:
 
     def _handle_container_event(self, ev: ContainerEvent) -> None:
         if self._loop is None or self._loop.is_closed():
+            return
+        if ev.instance_id is not None and ev.instance_id != self.config.instance_id:
             return
         if ev.action in ("die", "stop", "destroy", "oom", "start"):
             if ev.worker_id:

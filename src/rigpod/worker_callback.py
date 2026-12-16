@@ -351,6 +351,7 @@ class WorkerCallbackServer:
         try:
             sock.bind((self.host, self.port))
             sock.listen(128)
+            self.port = int(sock.getsockname()[1])
         except OSError as exc:
             sock.close()
             raise RigpodError(
