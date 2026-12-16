@@ -42,6 +42,10 @@ description: Run GPU pods and training/inference jobs on your local Linux GPU ma
    - `stop-pod` releases the GPU (and promotes queued pods) while keeping the container disk and `/workspace` intact.
    - `delete-pod` permanently removes the container AND `/workspace` (shared volumes are NOT deleted). Always confirm results are saved first.
 
+## Using the Server From Outside the Local Network
+
+If the user wants to reach rigpod from another network, or the connection fails while they are away from home, have them run `rigpod remote-setup` on the GPU server. It prints the laptop steps for Tailscale and changes nothing. Agent configuration does not change; only `HostName` in the laptop's SSH alias does.
+
 ## Local Serverless Workflow (Scale-to-Zero Endpoints)
 
 Use serverless endpoints when you want on-demand JSON inference or to multiplex multiple GPU models on one GPU without manually stopping/starting pods:

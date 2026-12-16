@@ -6,7 +6,7 @@ Turn your own Linux GPU machine into a local cloud-style GPU pod host for AI age
 
 - **Local control plane, zero cloud lock-in**: Runs directly on your Linux machine using Docker Engine, NVIDIA Container Toolkit (CDI preferred, legacy runtime fallback), NVML, and SQLite.
 - **Built for AI agents and humans**: Ships with a 38-tool MCP stdio server (`rigpod mcp`), a full CLI (`rigpod`), a host diagnostics tool (`rigpod doctor`), and a standard `SKILL.md` workflow guide.
-- **Safe remote access over SSH**: `rigpod serve` listens **only** on a private `0600` Unix domain socket inside a `0700` directory—no exposed network port or bearer token required. Remote machines connect through `ssh -T <host> ~/.local/bin/rigpod mcp`.
+- **Safe remote access over SSH**: `rigpod serve` listens **only** on a private `0600` Unix domain socket inside a `0700` directory—no exposed network port or bearer token required. Remote machines connect through `ssh -T <host> '~/.local/bin/rigpod' mcp`.
 - **Reliable long GPU jobs**: `exec-pod` is capped at 25 seconds with full process-group cleanup on timeout; `start-process` launches detached process-group jobs that survive `rigpod serve` restarts and stop cleanly (`TERM` → grace → `KILL`) with `/proc/<pid>/stat` start-time verification.
 - **Full convenience & local serverless layer**: Exclusive or opt-in shared GPU scheduling, FIFO GPU queue, timed auto-stop, live/recreate `update-pod`, optional SSH and Jupyter access, reusable templates, shared persistent volumes, encrypted secrets, private container registries, and **scale-to-zero local serverless endpoints** (`http` and `sdk` worker modes) with automatic idle-worker GPU preemption.
 
@@ -126,11 +126,66 @@ Host gpu
     IdentityFile ~/.ssh/id_ed25519
 ```
 
-Accept the host key once interactively so non-interactive MCP connections succeed:
+If your key is not on the server yet, create one if needed and copy it over. Naming the key with `-i` avoids authorizing every key in your SSH agent:
 
 ```bash
-ssh gpu '~/.local/bin/rigpod --version && ~/.local/bin/rigpod capacity'
+ssh-keygen -t ed25519
+ssh-copy-id -i ~/.ssh/id_ed25519.pub gpu
 ```
+
+On Windows, or if the server has password login disabled, add the contents of `id_ed25519.pub` as a new line in `~/.ssh/authorized_keys` on the server yourself.
+
+Connect once and accept the host key, then check that an agent can connect without being asked anything:
+
+```bash
+ssh gpu
+ssh -o BatchMode=yes gpu '~/.local/bin/rigpod capacity'
+```
+
+If your key has a passphrase, load it into your SSH agent first (`ssh-add`).
+
+### 6. Use your server from anywhere (optional, Tailscale)
+
+The alias above only works on your local network. [Tailscale](https://tailscale.com) gives the server a private name that works from any network, with no router changes and nothing exposed to the public internet. Your SSH key still controls who can log in.
+
+**On the server:**
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+rigpod remote-setup
+```
+
+`rigpod remote-setup` prints the exact steps for your laptop, with the server's name, your username, and the rigpod path filled in. It changes nothing.
+
+**On the laptop:** [install Tailscale](https://tailscale.com/download), sign in with the same account, and follow the printed steps. If you already use rigpod over SSH, that means changing one line:
+
+```sshconfig
+Host gpu
+    HostName my-server.example-tailnet.ts.net
+```
+
+Your agent configuration stays the same, and the alias keeps working at home.
+
+**Good to know:**
+
+- **Other services become reachable too.** Anything on the server listening on `0.0.0.0` can be reached by every device your Tailscale policy allows, and UFW rules may not block it. Restrict access in Tailscale before inviting anyone else.
+- **Key expiry.** Tailscale signs servers out after a set period unless you [disable key expiry](https://tailscale.com/docs/features/access-control/key-expiry) for that machine. Do this only for a server you trust, not for laptops.
+- **Tailscale SSH.** If it is on, agents can get stuck on a browser sign-in. `rigpod remote-setup` detects this and explains how to turn it off without locking yourself out.
+- **SSH into pods.** Unless you pass `sshPublicKey` or set `default_ssh_public_key`, rigpod uses the first key in the server's `~/.ssh/authorized_keys`, which may belong to another laptop.
+- **Using a different alias.** Set `ssh_host` in `config.toml` to match and restart rigpod. Running pods show the old connection commands until they are restarted.
+
+**If step 4 of the printed instructions fails:**
+
+| Symptom | Check |
+|---|---|
+| Name does not resolve | Tailscale is connected on the laptop and using Tailscale DNS, or use the printed IP address |
+| Connection times out | Both devices are online in the [admin console](https://login.tailscale.com/admin/machines), your access policy allows port 22, and the server's firewall allows SSH on `tailscale0` |
+| Connection refused | The SSH server is running and listening on all addresses; if it uses a custom port, add `Port` to the alias |
+| `Permission denied` | Your key is in the server's `authorized_keys` and loaded on the laptop |
+| `Host key verification failed` | Connect once with plain `ssh gpu` and accept the key |
+
+To undo this, put the old `HostName` back.
 
 ---
 
@@ -138,13 +193,13 @@ ssh gpu '~/.local/bin/rigpod --version && ~/.local/bin/rigpod capacity'
 
 `rigpod` never edits your agent configuration files automatically. Copy the snippet for your client below.
 
-- **Remote agent (Mac/laptop → Linux GPU host over SSH)**: use `ssh -T gpu ~/.local/bin/rigpod mcp` (replace `gpu` with your SSH host alias).
+- **Remote agent (Mac/laptop → Linux GPU host over SSH)**: use `ssh -T gpu '~/.local/bin/rigpod' mcp` (replace `gpu` with your SSH host alias). Keep the quotes when typing it in a shell: without them, `~` expands to your laptop's home directory instead of the server's.
 - **Local agent (running directly on the Linux GPU host)**: use `command: "rigpod"` (or `~/.local/bin/rigpod`) and `args: ["mcp"]`.
 
 ### Claude Code
 
 ```bash
-claude mcp add --transport stdio rigpod -- ssh -T gpu ~/.local/bin/rigpod mcp
+claude mcp add --transport stdio rigpod -- ssh -T gpu '~/.local/bin/rigpod' mcp
 ```
 
 Or add to `.mcp.json`:
@@ -237,6 +292,7 @@ Define multiple GPU model endpoints on a single GPU machine (e.g. Whisper, Flux,
 # Diagnostics & host status
 rigpod doctor
 rigpod capacity
+rigpod remote-setup                          # how to reach this server from anywhere (Tailscale)
 
 # Shared volumes, secrets, registries, and templates
 rigpod volumes create --name hf-cache --description "HuggingFace cache"
