@@ -258,7 +258,17 @@ args = ["-T", "gpu", "~/.local/bin/rigpod", "mcp"]
 
 ### Installing the Agent Skill (`SKILL.md`)
 
-Copy [`skill/rigpod/SKILL.md`](skill/rigpod/SKILL.md) into your agent's skills directory so the agent follows best practices (checking capacity, using `keepAlive`, `start-process` for long jobs, fetching outputs before `delete-pod`):
+The skill teaches your agent best practices: checking capacity, using `keepAlive`, `start-process` for long jobs, and fetching outputs before `delete-pod`.
+
+Install it for Claude Code, Codex and Gemini CLI with the [`skills`](https://github.com/vercel-labs/skills) CLI (requires Node.js):
+
+```bash
+npx skills add adithyakanchan/rigpod -g -a claude-code codex gemini-cli
+```
+
+This saves one copy in `~/.agents/skills/rigpod`, which Codex and Gemini CLI read directly, and links it into `~/.claude/skills`. Use `-a '*'` for every supported agent. Update it after a new rigpod release with `npx skills update -g`, or remove it with `npx skills remove rigpod -g`.
+
+To install by hand instead, copy [`skill/rigpod/SKILL.md`](skill/rigpod/SKILL.md) into your agent's skills directory:
 
 | Client | Skill path |
 |---|---|
