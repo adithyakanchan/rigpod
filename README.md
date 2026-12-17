@@ -10,6 +10,24 @@ Turn your own Linux GPU machine into a local cloud-style GPU pod host for AI age
 - **Reliable long GPU jobs**: `exec-pod` is capped at 25 seconds with full process-group cleanup on timeout; `start-process` launches detached process-group jobs that survive `rigpod serve` restarts and stop cleanly (`TERM` → grace → `KILL`) with `/proc/<pid>/stat` start-time verification.
 - **Full convenience & local serverless layer**: Exclusive or opt-in shared GPU scheduling, FIFO GPU queue, timed auto-stop, live/recreate `update-pod`, optional SSH and Jupyter access, reusable templates, shared persistent volumes, encrypted secrets, private container registries, and **scale-to-zero local serverless endpoints** (`http` and `sdk` worker modes) with automatic idle-worker GPU preemption.
 
+## How rigpod compares
+
+rigpod is for one Linux GPU machine that you and your AI agents use like a personal RunPod. If you need more than that, an established tool is probably a better fit:
+
+| If you need… | Consider |
+|---|---|
+| Several GPU servers, a team, or bursting into cloud GPUs | [dstack](https://github.com/dstackai/dstack) or [SkyPilot](https://github.com/skypilot-org/skypilot). Both can use your own servers over SSH alongside cloud providers. |
+| Serving LLMs from a pool of GPUs behind an OpenAI-compatible API | [GPUStack](https://github.com/gpustack/gpustack) |
+| Rented cloud GPUs | [RunPod](https://www.runpod.io/) or another GPU cloud |
+
+Where rigpod differs:
+
+- **One machine, little setup.** Docker and a user-level systemd service are enough. There is no Kubernetes, separate control server, gateway, or passwordless `sudo`.
+- **Agents call it directly.** The MCP server gives agents typed tools for pods, processes, volumes, secrets and endpoints, so they don't have to drive a CLI.
+- **A RunPod-style workflow.** Pods, templates and volumes work much like RunPod's, and serverless endpoints can run unmodified [RunPod SDK](https://github.com/runpod/runpod-python) workers (`sdk` mode).
+- **Built for sharing one GPU.** New pods can wait in a first-in, first-out queue for a busy GPU, and idle serverless workers give up the GPU when a pod needs it.
+- **No network-facing management API.** It listens on a private Unix socket, and remote machines reach it over SSH.
+
 ## Architecture
 
 ![rigpod Architecture](docs/architecture.png)
